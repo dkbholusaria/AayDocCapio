@@ -2116,6 +2116,22 @@ class AayDocCapioApp(QMainWindow):
         btn_email.clicked.connect(self._open_email_settings)
         layout.addWidget(btn_email)
 
+        _section("CALENDAR")
+        cal_row = QHBoxLayout()
+        cal_row.setSpacing(8)
+        btn_calendar = _btn("Calendar Sync…", "secondary", height=34, icon="btn_scan.png")
+        btn_calendar.setToolTip(
+            "Push litigation deadlines to your own CalDAV calendar so you can "
+            "see them on a phone or another computer.")
+        btn_calendar.clicked.connect(self._open_calendar_sync)
+        cal_row.addWidget(btn_calendar)
+        self.lbl_calendar_sync = QLabel("")
+        self.lbl_calendar_sync.setStyleSheet(
+            f"color:{_t().text_muted};font-size:11px;background:transparent;")
+        cal_row.addWidget(self.lbl_calendar_sync, stretch=1)
+        layout.addLayout(cal_row)
+        self._refresh_calendar_sync_summary()
+
         _section("APPEARANCE")
         theme_row = QHBoxLayout()
         theme_row.setSpacing(8)
@@ -5266,6 +5282,27 @@ class AayDocCapioApp(QMainWindow):
     def _open_email_settings(self):
         from ui.dialogs import SmtpSettingsDialog
         SmtpSettingsDialog(self, self.vault).exec()
+
+    def _refresh_calendar_sync_summary(self):
+        if not hasattr(self, "lbl_calendar_sync"):
+            return
+        from core.litigation.caldav_service import status_text
+        text = status_text(self.vault.get_calendar_settings())
+        self.lbl_calendar_sync.setText(text)
+        self.lbl_calendar_sync.setToolTip(text)
+
+    def _open_calendar_sync(self):
+        from ui.calendar_sync_dialog import CalendarSyncDialog
+        page = getattr(self, "_litigation_page", None)
+        provider = page.calendar_data if page is not None else (lambda: ([], [], {}))
+        dialog = CalendarSyncDialog(self, self.vault, provider)
+        if page is not None:
+            dialog.synced.connect(page.refresh_calendar_status)
+        dialog.synced.connect(self._refresh_calendar_sync_summary)
+        dialog.exec()
+        self._refresh_calendar_sync_summary()
+        if page is not None:
+            page.refresh_calendar_status()
 
     def _open_mail_docs(self):
         from ui.dialogs import MailDocsDialog

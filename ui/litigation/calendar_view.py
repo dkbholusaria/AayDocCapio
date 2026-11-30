@@ -12,7 +12,7 @@ from datetime import date
 
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QCalendarWidget, QListWidget,
-    QListWidgetItem, QLabel, QMenu, QFrame,
+    QListWidgetItem, QLabel, QMenu, QFrame, QPushButton,
 )
 from PyQt6.QtCore import pyqtSignal, Qt, QDate
 from PyQt6.QtGui import QColor, QTextCharFormat, QBrush, QFont
@@ -34,6 +34,7 @@ class LitigationCalendar(QWidget):
     """Month grid + day-detail list of litigation deadlines."""
 
     openCaseRequested = pyqtSignal(str, str)
+    syncRequested = pyqtSignal()
 
     def __init__(self, handlers, parent=None):
         super().__init__(parent)
@@ -62,6 +63,14 @@ class LitigationCalendar(QWidget):
             legend.addWidget(_lbl(label, 11, color=t.text_muted))
             legend.addSpacing(10)
         legend.addStretch(1)
+        self._sync_lbl = _lbl("", 10, color=t.text_muted)
+        legend.addWidget(self._sync_lbl)
+        self._sync_btn = QPushButton("Sync calendar…")
+        self._sync_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._sync_btn.setFixedHeight(28)
+        self._sync_btn.setStyleSheet(self._sync_btn_qss(t))
+        self._sync_btn.clicked.connect(lambda: self.syncRequested.emit())
+        legend.addWidget(self._sync_btn)
         outer.addLayout(legend)
 
         body = QHBoxLayout()
@@ -114,6 +123,10 @@ class LitigationCalendar(QWidget):
         """Repaint the current month (called when the tab is shown)."""
         self._apply_formats()
         self._on_select()
+
+    def set_sync_status(self, text: str):
+        self._sync_lbl.setText(text or "")
+        self._sync_lbl.setToolTip(text or "")
 
     # -- data -----------------------------------------------------------
 
@@ -240,8 +253,21 @@ class LitigationCalendar(QWidget):
         self._cal.setStyleSheet(self._cal_qss(t))
         self._list.setStyleSheet(self._list_qss(t))
         self._summary.setStyleSheet(self._summary_qss(t))
+        self._sync_btn.setStyleSheet(self._sync_btn_qss(t))
+        self._sync_lbl.setStyleSheet(
+            f"color:{t.text_muted};font-size:10px;background:transparent;")
         self._refresh_summary()
         self._apply_formats()
+
+    @staticmethod
+    def _sync_btn_qss(t):
+        return (
+            "QPushButton { border:1px solid " + t.border + "; border-radius:6px;"
+            " padding:3px 10px; font-size:10px; font-weight:bold;"
+            f" background:{t.bg_panel}; color:{t.text_primary}; }}"
+            "QPushButton:hover {"
+            f" background:{t.bg_table_alt}; }}"
+        )
 
     @staticmethod
     def _cal_qss(t):

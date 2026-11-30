@@ -1215,6 +1215,54 @@ class VaultManager:
             s["smtp_password_enc"] = ""
         self._save_raw(raw_data)
 
+    # --- Litigation calendar sync (F-45) ---
+
+    _CALENDAR_DEFAULTS = {
+        "calendar_sync_enabled": False,
+        "calendar_provider": "custom",
+        "calendar_server_url": "",
+        "calendar_username": "",
+        "calendar_password_enc": "",
+        "calendar_url": "",
+        "calendar_name": "",
+        "calendar_hide_details": False,
+        "calendar_include_pan": False,
+        "calendar_auto_sync": False,
+        "calendar_last_sync": "",
+        "calendar_last_status": "",
+        "calendar_event_map": {},
+    }
+
+    def get_calendar_settings(self) -> dict:
+        """Return calendar-sync settings with the app password decrypted."""
+        raw = self._get_raw().get("settings", {})
+        cfg = {}
+        for key, default in self._CALENDAR_DEFAULTS.items():
+            value = raw.get(key, default)
+            if isinstance(default, dict):
+                value = dict(value or {})
+            elif isinstance(default, bool):
+                value = bool(value)
+            cfg[key] = value
+        cfg["calendar_password"] = self.decrypt_password(
+            cfg.get("calendar_password_enc", ""))
+        return cfg
+
+    def save_calendar_settings(self, cfg: dict):
+        """Save calendar settings. Pass plain-text ``calendar_password``."""
+        raw_data = self._get_raw()
+        settings = raw_data.setdefault("settings", {})
+        for key in self._CALENDAR_DEFAULTS:
+            if key == "calendar_password_enc":
+                continue
+            if key in cfg:
+                settings[key] = cfg[key]
+        if "calendar_password" in cfg:
+            password = cfg["calendar_password"] or ""
+            settings["calendar_password_enc"] = (
+                self.encrypt_password(password) if password else "")
+        self._save_raw(raw_data)
+
     _ALL_DOCS = ["26as_pdf", "26as_xlsx", "168_pdf", "168_xlsx", "ais_pdf", "ais_xlsx", "tis_pdf",
                  "itr_form", "itr_receipt", "itr_v", "intimation"]
 

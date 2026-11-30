@@ -10,12 +10,13 @@ module view (Income Tax e-Proceedings) too.
 
 from __future__ import annotations
 
+import threading
 from datetime import date
 
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QStackedWidget,
 )
-from PyQt6.QtCore import pyqtSignal, Qt
+from PyQt6.QtCore import pyqtSignal, Qt, QObject
 
 from ui._theme import _t
 
@@ -47,6 +48,8 @@ class LitigationPage(QWidget):
         self._events = []
         self._tab_btns = []
         self._loaded = False
+        self._sync_bridge = None
+        self._syncing = False
 
         self._build_shell()
         self.refresh()
@@ -73,6 +76,8 @@ class LitigationPage(QWidget):
         self._matters.set_data(self._cases)
         self._itat.reload()
         self._gstat.reload()
+        self.refresh_calendar_status()
+        self._maybe_auto_sync()
         # Keep the dashboard's link dialog options in sync with the store.
         self._h.matter_options = lambda: [
             (m.id, m.client_name or m.client_pan, m.title)
@@ -82,6 +87,71 @@ class LitigationPage(QWidget):
     def matter_options(self):
         return [(m.id, m.client_name or m.client_pan, m.title)
                 for m in self._store.matters()]
+
+    def calendar_data(self):
+        """Return ``(cases, events, matters)`` for the calendar sync dialog."""
+        matters = {m.id: m.title for m in self._store.matters()}
+        return list(self._cases), list(self._events), matters
+
+    def refresh_calendar_status(self):
+        from core.litigation.caldav_service import status_text
+        self._calendar.set_sync_status(
+            status_text(self._vault.get_calendar_settings()))
+
+    def _open_calendar_sync(self):
+        from ui.calendar_sync_dialog import CalendarSyncDialog
+        dialog = CalendarSyncDialog(self, self._vault, self.calendar_data)
+        dialog.synced.connect(self.refresh_calendar_status)
+        dialog.exec()
+        self.refresh_calendar_status()
+
+    # -- background auto-sync -------------------------------------------
+
+    def _maybe_auto_sync(self):
+        if self._syncing:
+            return
+        cfg = self._vault.get_calendar_settings()
+        if not (cfg.get("calendar_auto_sync") and cfg.get("calendar_url")
+                and cfg.get("calendar_password")):
+            return
+        cases, events, matters = self.calendar_data()
+        self._syncing = True
+        bridge = _SyncBridge(self)
+        self._sync_bridge = bridge
+        bridge.done.connect(self._on_auto_sync_done)
+        bridge.failed.connect(self._on_auto_sync_failed)
+
+        def work():
+            try:
+                from core.litigation.caldav_service import sync_calendar
+                result = sync_calendar(cfg, cases, events, matters)
+            except Exception as exc:  # noqa: BLE001 — shown in the footer
+                try:
+                    bridge.failed.emit(str(exc))
+                except RuntimeError:
+                    pass
+                return
+            try:
+                bridge.done.emit(result)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_auto_sync_done(self, result):
+        self._syncing = False
+        self._sync_bridge = None
+        cfg = self._vault.get_calendar_settings()
+        cfg["calendar_event_map"] = result["map"]
+        cfg["calendar_last_sync"] = result["timestamp"]
+        cfg["calendar_last_status"] = result["status"]
+        self._vault.save_calendar_settings(cfg)
+        self.refresh_calendar_status()
+
+    def _on_auto_sync_failed(self, message):
+        self._syncing = False
+        self._sync_bridge = None
+        self._calendar.set_sync_status(f"Auto-sync failed: {message}")
 
     # -- shell ----------------------------------------------------------
 
@@ -134,6 +204,7 @@ class LitigationPage(QWidget):
         self._dashboard.openCaseRequested.connect(self.openCaseRequested)
         self._calendar = LitigationCalendar(handlers)
         self._calendar.openCaseRequested.connect(self.openCaseRequested)
+        self._calendar.syncRequested.connect(self._open_calendar_sync)
         self._matters = LitigationMatters(self._store, handlers)
         self._itat = ITATCasesView(self._store, handlers)
         self._gstat = GSTATCasesView(self._store, handlers)
@@ -225,6 +296,13 @@ class LitigationPage(QWidget):
         self._matters.repaint_theme(t)
         self._itat.repaint_theme(t)
         self._gstat.repaint_theme(t)
+
+
+class _SyncBridge(QObject):
+    """Signal bridge for the daemon auto-sync thread."""
+
+    done = pyqtSignal(object)
+    failed = pyqtSignal(str)
 
 
 class _Callbacks:
