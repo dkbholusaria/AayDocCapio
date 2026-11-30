@@ -261,6 +261,27 @@ class LitigationStore:
                                  date_label)
         self.save(data)
 
+    def record_hearing_change(self, case_uid_value: str, previous: str,
+                              current: str) -> bool:
+        """Archive a replaced next-hearing date so the calendar keeps it.
+
+        The tab shows only the latest next-hearing date; every earlier date is
+        kept in ``hearings`` and rendered by the adapters. Returns True when a
+        previous date was archived.
+        """
+        prev = (previous or "").strip()
+        cur = (current or "").strip()
+        if not prev or not cur or prev == cur:
+            return False
+        data = self.get()
+        bucket = data["hearings"].setdefault(case_uid_value, [])
+        if prev in bucket:
+            return False
+        bucket.append(prev)
+        self._append_history(data, case_uid_value, "hearing_added", prev)
+        self.save(data)
+        return True
+
     def all_hearings(self) -> dict:
         return dict(self.get()["hearings"])
 
