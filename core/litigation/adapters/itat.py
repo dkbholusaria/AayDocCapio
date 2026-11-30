@@ -93,6 +93,7 @@ class ITATAdapter:
         rows = store.itat_cases()
         self._cache = {r.get("id", ""): r for r in rows if r.get("id")}
         matter_map = store.case_matter_map()
+        close_overrides = store.case_close_overrides()
         out = []
         for raw in rows:
             cid = str(raw.get("id") or "").strip()
@@ -100,7 +101,9 @@ class ITATAdapter:
                 continue
             uid = case_uid(MODULE_ITAT, cid)
             status = str(raw.get("case_status") or raw.get("status") or "Pending").strip()
-            closed = "disposed" in status.lower() or "closed" in status.lower()
+            closed = close_overrides.get(uid)
+            if closed is None:
+                closed = "disposed" in status.lower() or "closed" in status.lower()
             next_hearing = raw.get("next_hearing") or raw.get("date_of_next_hearing") or ""
             title = str(raw.get("appeal_number") or raw.get("title") or cid).strip()
             appeal_type = str(raw.get("appeal_type_label") or raw.get("appeal_type") or "").strip()
@@ -136,14 +139,17 @@ class ITATAdapter:
 
     def collect_events(self, cases, store, today=None):
         current = today or date.today()
+        hearings_map = store.all_hearings()
         out = []
         for uc in cases:
             if uc.module != MODULE_ITAT:
                 continue
             raw = self._cache.get(uc.native_id) or {}
-            nh = raw.get("next_hearing") or raw.get("date_of_next_hearing") or ""
-            nh_date = _parse_date(nh)
-            if nh_date is None:
+            labels = [raw.get("next_hearing") or raw.get("date_of_next_hearing") or ""]
+            labels.extend(hearings_map.get(uc.uid) or [])
+            dates = {d for d in (_parse_date(label) for label in labels)
+                     if d is not None}
+            if not dates:
                 continue
             if uc.closed:
                 state = EVENT_STATE_CLOSED
@@ -151,19 +157,24 @@ class ITATAdapter:
                 state = EVENT_STATE_IGNORED
             else:
                 state = EVENT_STATE_OPEN
-            days = (nh_date - current).days
-            urgency = "High" if 0 <= days <= 7 else ("Medium" if days > 7 else "High")
-            out.append(UnifiedEvent(
-                eid=event_uid(uc.uid, EVENT_HEARING, f"next:{nh_date.isoformat()}"),
-                case_uid=uc.uid,
-                module=MODULE_ITAT,
-                kind=EVENT_HEARING,
-                title=f"Next hearing — {uc.title}",
-                date=nh_date,
-                state=state,
-                urgency=urgency,
-                native_doc_id=uc.native_id,
-            ))
+            latest = max(dates)
+            for hearing_date in sorted(dates):
+                days = (hearing_date - current).days
+                urgency = "High" if 0 <= days <= 7 else ("Medium" if days > 7 else "High")
+                title = (f"Next hearing — {uc.title}" if hearing_date == latest
+                         else f"Hearing — {uc.title}")
+                out.append(UnifiedEvent(
+                    eid=event_uid(uc.uid, EVENT_HEARING,
+                                  f"next:{hearing_date.isoformat()}"),
+                    case_uid=uc.uid,
+                    module=MODULE_ITAT,
+                    kind=EVENT_HEARING,
+                    title=title,
+                    date=hearing_date,
+                    state=state,
+                    urgency=urgency,
+                    native_doc_id=uc.native_id,
+                ))
         return out
 
 

@@ -17,9 +17,10 @@ from PyQt6.QtGui import QColor
 
 from ui._theme import _t
 from ui.helpers import _lbl, _btn
+from core.litigation.model import case_uid
 from automation.itat_case_status import BENCH_OPTIONS, TYPE_OPTIONS, fetch_itat_case_status
 
-_COLS = ("Appeal No", "Bench", "Type", "Year", "Parties", "Status", "Next Hearing", "Last Fetched")
+_COLS = ("Appeal No", "Bench", "Type", "Year", "Parties", "Status", "State", "Next Hearing", "Last Fetched")
 
 
 def _now_label() -> str:
@@ -143,6 +144,9 @@ class ITATCasesView(QWidget):
         self.btn_delete = _btn("Remove", "secondary", height=32)
         self.btn_delete.clicked.connect(self.remove_selected)
         hdr.addWidget(self.btn_delete)
+        self.btn_state = _btn("Close Case", "secondary", height=32)
+        self.btn_state.clicked.connect(self.toggle_selected_state)
+        hdr.addWidget(self.btn_state)
         outer.addLayout(hdr)
 
         info = _lbl("Add bench, appeal type, case number and year. Fetch solves audio captcha (AJAX pre-verified), reads case status/next hearing, and saves available case details. Next hearing appears in Calendar.", 10, color=t.text_muted)
@@ -159,9 +163,10 @@ class ITATCasesView(QWidget):
         self.table.setStyleSheet(self._table_qss(t))
         hdrv = self.table.horizontalHeader()
         hdrv.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        for i, w in enumerate([170, 110, 140, 70, 280, 120, 120, 140]):
+        for i, w in enumerate([170, 110, 140, 70, 280, 120, 80, 120, 140]):
             self.table.setColumnWidth(i, w)
         hdrv.setStretchLastSection(True)
+        self.table.itemSelectionChanged.connect(self._sync_state_button)
         outer.addWidget(self.table, 1)
 
         self.status_lbl = _lbl("", 10, color=t.text_muted)
@@ -182,11 +187,13 @@ class ITATCasesView(QWidget):
     def reload(self):
         self._rows = self._store.itat_cases()
         self._render()
+        self._sync_state_button()
 
     def _render(self):
         t = _t()
         self.table.setRowCount(len(self._rows))
         for r, case in enumerate(self._rows):
+            closed = self._store.case_closed(case_uid("itat", case["id"]))
             vals = [
                 case.get("appeal_number") or case.get("appeal_number_raw") or "",
                 case.get("bench_label") or case.get("bench") or "",
@@ -194,13 +201,16 @@ class ITATCasesView(QWidget):
                 case.get("year") or "",
                 case.get("parties_raw") or case.get("parties") or case.get("client_name") or "",
                 case.get("case_status") or case.get("status") or "",
+                "Closed" if closed else "Open",
                 case.get("next_hearing") or case.get("date_of_next_hearing") or "",
                 case.get("last_fetched") or "",
             ]
             for c, val in enumerate(vals):
                 item = QTableWidgetItem(str(val))
                 item.setForeground(QColor(t.text_primary))
-                if c == 6 and not str(val).strip():
+                if c == 6:
+                    item.setForeground(QColor(t.text_muted if closed else t.text_primary))
+                if c == 7 and not str(val).strip():
                     item.setText("—")
                     item.setForeground(QColor(t.text_muted))
                 self.table.setItem(r, c, item)
@@ -211,6 +221,34 @@ class ITATCasesView(QWidget):
         if 0 <= row < len(self._rows):
             return self._rows[row]
         return None
+
+    def _case_row(self, case_id):
+        for case in self._rows:
+            if case.get("id") == case_id:
+                return case
+        return None
+
+    def _sync_state_button(self):
+        case = self._selected_case()
+        if not case:
+            self.btn_state.setText("Close Case")
+            self.btn_state.setEnabled(False)
+            return
+        closed = self._store.case_closed(case_uid("itat", case["id"]))
+        self.btn_state.setText("Reopen Case" if closed else "Close Case")
+        self.btn_state.setEnabled(True)
+
+    def toggle_selected_state(self):
+        case = self._selected_case()
+        if not case:
+            return
+        uid = case_uid("itat", case["id"])
+        closed = self._store.case_closed(uid)
+        self._store.set_case_closed(uid, not closed)
+        self.status_lbl.setText("Case reopened" if closed else "Case closed")
+        self._h.on_changed()
+        self.reload()
+        self._sync_state_button()
 
     def add_case(self):
         dlg = ITATCaseDialog(self)
@@ -309,6 +347,8 @@ class ITATCasesView(QWidget):
         row = rows[0]
         parties = row.get("parties") or ""
         nh = (row.get("next_hearing") or "").strip()
+        previous = (self._case_row(case_id) or {}).get("next_hearing") or ""
+        self._store.record_hearing_change(case_uid("itat", case_id), previous, nh)
         self._store.update_itat_case(
             case_id,
             appeal_number=row.get("appeal_number") or "",
