@@ -73,6 +73,7 @@ class GstCase:
     due_raw: str = ""            # portal text as archived in _meta.json
     legacy_ref_id: bool = False  # True when a schema-1 fake case id was hidden
     arn: str = ""                # ARN from the case-task feed
+    appln_cd: str = ""           # portal application code (e.g. CNREG)
     # -- B-40 WS-2 (all defaulted so older construction sites keep working) --
     case_open: bool = True             # final word: derived close + manual override
     remanded: bool = False
@@ -151,6 +152,19 @@ def _parse_date(value: str):
     text = value.strip()
     if not text:
         return None
+    # The litigation case-task feed sends epoch milliseconds as a string
+    # (e.g. "1704825000000").  Treat 10-13 digit numbers as epoch seconds or
+    # milliseconds so old _meta.json files can still be compared by date.
+    if text.isdigit() and 10 <= len(text) <= 13:
+        try:
+            seconds = int(text) / (1000 if len(text) >= 12 else 1)
+            # Portal timestamps are IST midnight; convert before taking the
+            # calendar date so a 00:00 IST record is not shown as yesterday.
+            stamp = datetime.utcfromtimestamp(seconds) + timedelta(
+                hours=5, minutes=30)
+            return stamp.date()
+        except (ValueError, OverflowError, OSError):
+            return None
     lowered = text.lower()
     if lowered.startswith("as ") or lowered in _EMPTY_DATE_TOKENS:
         return None
@@ -254,8 +268,12 @@ def _status_from(meta_entry: dict, replied: bool, is_order: bool,
                  due: str, today: date) -> str:
     raw = (meta_entry.get("status") or "").strip()
     low = raw.lower()
+    # B-134: an order is an open action — the appeal decision is still ahead.
+    # The notice/reply rows it closes are handled per chain in _finish_cases;
+    # the order itself must never disappear as "Closed" merely because the
+    # portal says the case is over.
     if is_order or meta_entry.get("order_files"):
-        return "Closed"
+        return "Open"
     if any(word in low for word in _CLOSED_WORDS):
         return "Closed"
     if replied:
@@ -407,6 +425,7 @@ def _scan_cases(root: str, assessees: list[dict] | None = None,
                 due_raw=due,
                 legacy_ref_id=bool(legacy),
                 arn=(entry.get("arn") or "").strip(),
+                appln_cd=(entry.get("appln_cd") or "").strip(),
                 **{key: (entry.get(key) or ([] if key == "details" else ""))
                    for key in ("hearing_date", "reply_due_date",
                                "payment_due_date", "order_date", "period_from",
@@ -495,8 +514,10 @@ def _derive_status(case: GstCase, today: date) -> str:
         return "Closed"
     if case.remanded and not case.is_order:
         return "Remanded"
-    if case.is_order and case.has_appeal_order:
-        return "Under appeal"
+    if case.is_order:
+        # B-134: an order is an open action until an appeal order exists. Its
+        # own "due date" (often a payment date) must not turn it into Overdue.
+        return "Under appeal" if case.has_appeal_order else "Open"
     if case.responded:
         return "Replied"
     due = _due_date_of(case)
@@ -511,13 +532,24 @@ def _finish_cases(cases: list[GstCase], case_state, doc_overrides,
     current = today or _today()
     chains = build_chains(cases)
     for chain in chains:
+        chain_portal_closed = bool(chain["portal_closed"])
+        orders = [row for row in chain["cases"] if row.is_order]
         for case in chain["cases"]:
             case.chain_key = chain["key"]
             case.chains = list(chain["cases"])
-            case.portal_closed = bool(chain["portal_closed"])
             case.remanded = bool(chain["remanded"])
-            case.case_open = not case.portal_closed
             case.has_appeal_order = bool(chain["has_appeal_order"])
+            if case.is_order:
+                # B-134: the order is an open action for the appeal decision,
+                # even when the portal calls the case closed.
+                case.portal_closed = False
+                case.case_open = True
+            elif _closed_by_later_order(case, orders):
+                case.portal_closed = True
+                case.case_open = False
+            else:
+                case.portal_closed = chain_portal_closed
+                case.case_open = not chain_portal_closed
     for case in cases:
         entry = _state_entry_for(case, case_state)
         if isinstance(entry, dict) and "closed" in entry:
@@ -1198,14 +1230,51 @@ def _clean_key(value) -> str:
     return "" if text.upper() in ("", "NA", "N/A", "-") else text
 
 
+_ARN_TOKEN_RE = re.compile(r"^(?:AA|AD|ZD|ZA|ZN|ZO)[0-9A-Z]{8,}$", re.I)
+
+
+def _attachment_arn(case: GstCase) -> str:
+    """ARN token carried by a case or by one of its attachment filenames."""
+    arn = _clean_key(case.arn)
+    if arn:
+        return arn.upper()
+    for doc in case.docs or []:
+        for rel in doc.files or []:
+            for token in re.split(r"[^A-Za-z0-9]+", os.path.basename(rel)):
+                if _ARN_TOKEN_RE.match(token):
+                    return token.upper()
+    return ""
+
+
+def _cnreg_chain_key(case: GstCase) -> str:
+    """Chain key for registration-cancellation rows.
+
+    CNREG rows often have no shared ``case_id`` and different references: the
+    show-cause notice and the later dropping order are different portal
+    records.  The shared ARN in their attachment names is the link.  Older
+    data without the ARN falls back to the client + GSTIN, which is the
+    registration-cancellation proceeding for that registration.
+    """
+    if (case.appln_cd or "").strip().upper() != "CNREG":
+        return ""
+    arn = _attachment_arn(case)
+    if arn:
+        return f"cnreg|{arn}"
+    gstin = _clean_key(case.gstin)
+    return f"cnreg|{case.client_key}|{gstin}" if gstin else f"cnreg|{case.client_key}"
+
+
 def case_chain_key(case: GstCase) -> str:
     """Group key for a proceeding chain. Never returns ''.
 
-    Priority (first non-empty wins): the portal case id, the application
-    definition id (the stable join key), then the reference scoped to the
-    client (a reference is only unique within one client), then the notice
-    type + issue date, then the row's own id.
+    Priority (first non-empty wins): the registration-cancellation ARN, the
+    portal case id, the application definition id (the stable join key), then
+    the reference scoped to the client (a reference is only unique within one
+    client), then the notice type + issue date, then the row's own id.
     """
+    cnreg = _cnreg_chain_key(case)
+    if cnreg:
+        return cnreg
     for candidate in (case.case_id, case.app_def_id):
         text = _clean_key(candidate)
         if text:
@@ -1219,15 +1288,39 @@ def case_chain_key(case: GstCase) -> str:
     return case.id or f"{case.client_key}|row"
 
 
+def _closed_by_later_order(case: GstCase, orders: list[GstCase]) -> bool:
+    """True when a non-order row is followed by an order in its chain.
+
+    B-134: an order closes the notices/replies that came before it, but it is
+    not itself a closed record.  Dates are required — an undated row is left
+    alone rather than guessed.
+    """
+    if case.is_order:
+        return False
+    notice_date = _parse_date(case.issued_raw or case.issued)
+    if notice_date is None:
+        return False
+    for order in orders:
+        order_date = _parse_date(order.issued_raw or order.issued)
+        if order_date is not None and order_date >= notice_date:
+            return True
+    return False
+
+
 def _chain_closed(cases: list[GstCase]) -> tuple[bool, bool]:
-    """(closed by order, remanded) for one chain's rows."""
+    """(closed by the portal, remanded) for one chain's rows.
+
+    The mere presence of an order is deliberately NOT a chain-wide closure:
+    B-134 keeps the order open for the appeal decision and closes only the
+    notice rows that precede it (handled per row in :func:`_finish_cases`).
+    """
     closed = False
     remanded = False
     for case in cases:
-        if case.is_order or case.portal_closed:
+        if case.portal_closed:
             closed = True
         low = (case.raw_status or "").lower()
-        if any(word in low for word in _CLOSED_WORDS):
+        if not case.is_order and any(word in low for word in _CLOSED_WORDS):
             closed = True
         for detail in case.details or []:
             bucket = (detail.get("bucket") or "").strip().lower()
@@ -1284,13 +1377,17 @@ def build_chains(cases: list[GstCase]) -> list[dict]:
 def history_key(case: GstCase) -> str:
     """Stable key used to group related GST rows into one proceeding chain.
 
-    Prefers the real litigation case id, then the ARN (so an appeal chain with
-    the same ARN and no case ids stays together), then the notice reference,
-    then the row's own id. Legacy rows whose fake ``case_id`` was suppressed
-    fall through to the same reference string they were grouped by before, so
-    existing chains do not split on upgrade.
+    Prefers the registration-cancellation ARN, then the real litigation case
+    id, then the ARN (so an appeal chain with the same ARN and no case ids
+    stays together), then the notice reference, then the row's own id.
+    Legacy rows whose fake ``case_id`` was suppressed fall through to the
+    same reference string they were grouped by before, so existing chains do
+    not split on upgrade.
     """
 
+    cnreg = _cnreg_chain_key(case)
+    if cnreg:
+        return cnreg
     return (case.case_id or case.arn or case.ref_id or case.id or "").strip()
 
 

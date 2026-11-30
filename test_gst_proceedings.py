@@ -162,7 +162,7 @@ def test_model_build_cases_statuses():
         assert len(cases) == 2
         by_ref = {case.ref_id: case for case in cases}
         assert by_ref["A"].status == "Overdue"
-        assert by_ref["B"].status == "Closed"
+        assert by_ref["B"].status == "Open"
         assert by_ref["B"].is_order is True
         counts = kpis(cases)
         assert counts["total"] == 2

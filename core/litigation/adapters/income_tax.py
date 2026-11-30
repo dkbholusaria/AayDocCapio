@@ -41,15 +41,27 @@ def _case_type(case) -> str:
     return "notice"
 
 
+_ORDER_LIFECYCLE_STATUSES = (
+    "Under appeal",
+    "2nd appeal window",
+    "Appeal window",
+    "Limitation expired",
+)
+
+
 def _case_status(case) -> str:
     if not case.case_open:
         return "Closed"
     docs = getattr(case, "docs", []) or []
     statuses = {d.status for d in docs}
+    # An order's own appeal/limitation status wins while the case is open.  The
+    # case is kept open for the appeal decision (B-134), so a notice that was
+    # closed by the order must not mask the order's status.
+    for order_status in _ORDER_LIFECYCLE_STATUSES:
+        if order_status in statuses:
+            return order_status
     if "Overdue" in statuses:
         return "Overdue"
-    if "Under appeal" in statuses or "Appeal window" in statuses:
-        return "Under appeal"
     if "Remanded" in statuses:
         return "Remanded"
     if "Open" in statuses:

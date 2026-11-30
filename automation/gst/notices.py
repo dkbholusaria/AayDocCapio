@@ -375,6 +375,13 @@ def merge_api_rows(rows: list[dict], api_rows: list[dict],
         base["amount"] = str(api_row.get("amount") or "").strip()
         base["doc_id"] = str(api_row.get("docId") or "").strip()
         base["app_def_id"] = str(api_row.get("appDefId") or "").strip()
+        # A real litigation caseId from the notices feed links a notice to its
+        # later order. Keep a DOM value when the API omits it, and never let a
+        # reference-shaped "case id" masquerade as the case.
+        api_case_id = str(api_row.get("caseId") or "").strip()
+        if api_case_id:
+            base["case_id"] = distinct_id(
+                api_case_id, base.get("ref_id") or "")
         base["pdf_download_url"] = str(api_row.get("pdfDownloadURL") or "").strip()
         base["appln_cd"] = str(api_row.get("applnCd") or "").strip()
         base["issued_by"] = str(api_row.get("issuedBy") or "").strip()

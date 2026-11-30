@@ -55,31 +55,31 @@ def _case(cid="GSTLOGIN01:01", **extra):
 
 # -- T10 --------------------------------------------------------------------
 
-def test_derived_closed_when_order_present():
+def test_order_stays_open_even_when_portal_closed():
     with tempfile.TemporaryDirectory() as tmp:
         _write_meta(tmp, [_notice(1, "DRC-07", is_order=True,
+                                  status="Closed",
                                   order_files=["order.pdf"])])
         cases = build_cases(tmp, [], today=TODAY)
     assert len(cases) == 1
     case = cases[0]
-    assert case.portal_closed is True
-    assert case.case_open is False
-    assert case.status == "Closed"
+    assert case.portal_closed is False     # an order is not a closed chain
+    assert case.case_open is True
+    assert case.status == "Open"
 
 
 # -- T11 --------------------------------------------------------------------
 
-def test_manual_reopen_wins_over_an_order():
+def test_manual_close_wins_over_an_order():
     with tempfile.TemporaryDirectory() as tmp:
         _write_meta(tmp, [_notice(1, "DRC-07", is_order=True,
                                   order_files=["order.pdf"])])
         cases = build_cases(
             tmp, [], today=TODAY,
-            case_state={"GSTLOGIN01:01": {"closed": False}})
+            case_state={"GSTLOGIN01:01": {"closed": True}})
     case = cases[0]
-    assert case.portal_closed is True      # the portal did close it
-    assert case.case_open is True          # the manual entry is the final word
-    assert case.status == "Open"
+    assert case.case_open is False
+    assert case.status == "Closed"
 
 
 # -- T12 --------------------------------------------------------------------
