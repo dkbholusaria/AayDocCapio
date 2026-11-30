@@ -35,7 +35,13 @@ def collect_all(root, assessees, store, today=None):
     doc_overrides = store.doc_overrides()
     overridden = []
     for event in all_events:
+        # B-40 WS-2: doc overrides are module-agnostic — the hub writes
+        # ``"<module>:<native doc id>"`` — so an event uid lookup falls back
+        # to that prefixed key. The Income Tax path wrote ``it:<doc id>``,
+        # which the fallback now resolves identically.
         ov = doc_overrides.get(event.eid)
+        if not ov and event.native_doc_id:
+            ov = doc_overrides.get(f"{event.module}:{event.native_doc_id}")
         if ov and ov.get("ignored") and event.state != "closed":
             event = replace(event, state="ignored")
         overridden.append(event)

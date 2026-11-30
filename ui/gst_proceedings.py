@@ -1,20 +1,32 @@
-"""GST ▸ Proceedings workspace.
+"""GST ▸ Proceedings workspace (B-40 WS-2).
 
-A GST-specific view over the notice/order records written by
-:mod:`automation.gst.notices`. Kept separate from the Income Tax
-``EProceedingsWorkspace`` because GST notices use a flat list, a different set
-of dates/statuses and their own metadata schema.
+Case-centric view over the notice/order records written by
+:mod:`automation.gst.notices`: clickable KPI cards, a filterable table, and a
+per-case detail area with Overview / Case Timeline / Appeals & Orders /
+Limitations tabs. All data and every date comes from
+:mod:`ui.gst_proceedings_model`; this module is presentation only.
+
+Manual Close/Reopen is persisted in the vault setting ``gst_case_state`` — the
+same shape the Income Tax workspace uses for ``eproc_case_state`` — so a manual
+decision survives every rescan:
+
+    {"<client_key>:<index>": {"closed": bool, "updated": "DD-Mon-YYYY"}}
 """
+
 from __future__ import annotations
 
+import csv
 import os
 from datetime import date
 
-from PyQt6.QtCore import Qt, QUrl
-from PyQt6.QtGui import QDesktopServices, QColor
+from PyQt6.QtCore import Qt, QTimer, QUrl
+from PyQt6.QtGui import QColor, QDesktopServices, QGuiApplication
 from PyQt6.QtWidgets import (
+    QButtonGroup,
     QComboBox,
+    QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -22,7 +34,9 @@ from PyQt6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QPushButton,
+    QSizePolicy,
     QSplitter,
+    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -30,7 +44,20 @@ from PyQt6.QtWidgets import (
 )
 
 from ui._theme import _t
+from ui.eproc_ui_kit import (
+    _clear_layout,
+    _countdown,
+    _limitation_tint,
+    _muted,
+    _panel,
+    _pill,
+    _scroll_panel,
+    _status_tint,
+    limitation_note,
+)
+from ui.gst_case_timeline import GstCaseTimeline
 from ui.gst_proceedings_model import (
+    LIMITATION_NOTE,
     GstCase,
     _parse_date,
     amount_value,
@@ -38,20 +65,54 @@ from ui.gst_proceedings_model import (
     filter_cases,
     group_for_case,
     kpis,
-    proceedings_groups,
+    timeline_entries,
 )
 from ui.helpers import _btn, _lbl
+from ui.widgets import ClickableCard
 
-_KPIS = (
-    ("total", "Total"),
-    ("open", "Open"),
-    ("overdue", "Overdue"),
-    ("due7", "Due in 7 days"),
-    ("replied", "Replied"),
-    ("orders", "Orders"),
-    ("demand", "Demand"),
-    ("files", "Attachments"),
+_GST_CASE_STATE_KEY = "gst_case_state"
+_LITIGATION_SETTINGS_KEY = "litigation"
+
+TAB_KEYS = ("overview", "timeline", "appeals", "limitations")
+TAB_LABELS = ("Overview", "Case Timeline", "Appeals & Orders", "Limitations")
+
+# Thirteen cards in two rows of seven and six. The token is a :class:`ThemeColors`
+# attribute, never a literal colour.
+KPI_SPECS = (
+    ("cases", "Cases", "Every downloaded GST record", "accent"),
+    ("open_cases", "Open Cases", "Still running on the portal", "success"),
+    ("fresh_notices", "Fresh Notices",
+     "Notices with more than 15 days or no due date", "accent_mca"),
+    ("due7", "Due within 7 days", "Reply due this week", "error"),
+    ("due15", "Due within 15 days", "Reply due this fortnight", "warning"),
+    ("overdue", "Overdue", "Reply date has passed", "error"),
+    ("under_appeal", "Under Appeal",
+     "Open records with an appeal order in the chain", "accent_mca"),
+    ("closed_by_order", "Closed by Order", "An order closed the record", "success"),
+    ("remanded", "Remanded", "Set aside, back for a fresh decision", "warning"),
+    ("replied", "Replied", "A reply or response is on record", "success"),
+    ("overdue_limitations", "Overdue Limits",
+     "A limitation date has passed", "error"),
+    ("demand", "Demand (Rs.)", "Total demand across orders", "accent_it"),
+    ("files", "Attachments", "Downloaded notice, reply and order files",
+     "text_muted"),
 )
+
+_KPI_TABS = {
+    "fresh_notices": "timeline",
+    "due7": "timeline",
+    "due15": "timeline",
+    "overdue": "timeline",
+    "under_appeal": "appeals",
+    "remanded": "timeline",
+    "overdue_limitations": "limitations",
+}
+
+_STATUS_FILTERS = ("All", "Open", "Overdue", "Replied", "Remanded",
+                   "Under appeal", "Closed")
+
+_COLUMNS = ("Issued", "Client / GSTIN", "Type", "Description",
+            "Reference / Case ID", "Due", "Amount", "Status", "Chain")
 
 _ATTACHMENT_GROUPS = (
     ("notice", "Notices"),
@@ -59,10 +120,72 @@ _ATTACHMENT_GROUPS = (
     ("order", "Orders"),
 )
 
-_STATUS_FILTERS = ("All", "Open", "Overdue", "Replied", "Closed")
+_DOC_MIX = (
+    ("notice", "Notices"),
+    ("reply", "Replies"),
+    ("order", "Orders"),
+    ("rectification", "Rectification"),
+    ("remand", "Remands"),
+)
+
+_KIND_DOT = {
+    "notice": "accent",
+    "reply": "success",
+    "order": "accent_mca",
+    "rectification": "warning",
+    "remand": "warning",
+}
+
+
+def _inr(value) -> str:
+    """Indian digit grouping: 1234567.5 -> "12,34,567"."""
+    try:
+        number = float(value or 0)
+    except (TypeError, ValueError):
+        return "0"
+    negative = number < 0
+    whole = str(int(abs(round(number))))
+    if len(whole) > 3:
+        head, tail = whole[:-3], whole[-3:]
+        groups = []
+        while len(head) > 2:
+            groups.insert(0, head[-2:])
+            head = head[:-2]
+        if head:
+            groups.insert(0, head)
+        whole = ",".join(groups + [tail])
+    return ("-" if negative else "") + whole
+
+
+def _dash(text: str) -> str:
+    text = (text or "").strip()
+    return text or "\u2014"
+
+
+def cases_to_csv(cases) -> list[list[str]]:
+    """The table exactly as shown, as rows (header first) — pure, no dialog."""
+    rows = [list(_COLUMNS)]
+    for case in cases or []:
+        client = case.client_name or case.client_key
+        if case.gstin:
+            client = f"{client} · {case.gstin}"
+        rows.append([
+            _dash(case.display_issued),
+            client,
+            case.notice_type or "Notice",
+            case.description or "\u2014",
+            case.case_id or case.ref_id or case.app_def_id or "\u2014",
+            _dash(case.display_due),
+            f"\u20b9{case.amount}" if amount_value(case) else "\u2014",
+            case.status,
+            f"{len(case.chains)} in chain" if len(case.chains) > 1 else "",
+        ])
+    return rows
 
 
 class GstProceedingsWorkspace(QWidget):
+    """GST Notice & Order case workspace."""
+
     def __init__(self, vault, assessees_provider, parent=None):
         super().__init__(parent)
         self._vault = vault
@@ -71,58 +194,126 @@ class GstProceedingsWorkspace(QWidget):
         self._case_by_id: dict[str, GstCase] = {}
         self._row_cases: dict[int, GstCase] = {}
         self._selected_id = ""
+        self._active_tab = "overview"
+
+        self._kpi_filter = None
+        self._kpi_cards: dict[str, ClickableCard] = {}
         self._kpi_values: dict[str, QLabel] = {}
+        self._kpi_row1 = None
+        self._kpi_row2 = None
+        self._kpi_pill = None
+        self._kpi_pill_label = None
+        self._tab_buttons: list[QPushButton] = []
+        self._stack = None
+        self._timeline = None
+
+        self._toast_label = None
+        self._toast_seq = 0
 
         self._build_shell()
         self._render_detail()
 
+    # ------------------------------------------------------------------
+    # Public interface
+    # ------------------------------------------------------------------
+
     def refresh(self) -> None:
+        """Rescan the download root, keeping the selected case when possible."""
         root = self._vault.get_setting("download_root_dir", "") or ""
+        state = self._vault.get_setting(_GST_CASE_STATE_KEY, {}) or {}
         try:
             assessees = self._assessees_provider() or []
         except Exception:
             assessees = []
-        self._cases = build_cases(root, assessees)
+        self._cases = build_cases(root, assessees, case_state=state)
         self._case_by_id = {case.id: case for case in self._cases}
         self._refresh_kpis()
         self._refresh_type_filter()
         self._render_list()
 
+    def kpi_snapshot(self) -> dict:
+        """Model KPI counts for the currently loaded cases."""
+        return kpis(self._cases)
+
     def goto_case(self, case_id: str) -> None:
-        if case_id in self._case_by_id:
-            self._selected_id = case_id
-            self._select_row_for_case(case_id)
+        """Select a case, clearing filters when it is not currently visible."""
+        if case_id not in self._case_by_id:
+            return
+        visible = {case.id for case in self._filtered()}
+        if case_id not in visible:
+            self._reset_filters()
+            visible = {case.id for case in self._filtered()}
+            if case_id not in visible:
+                return
+        self._selected_id = case_id
+        self._select_row_for_case(case_id)
+
+    def selected_case_id(self) -> str:
+        return self._selected_id
+
+    def badges_text(self) -> str:
+        """The badge words shown for the selected case (for tests and tools)."""
+        case = self._selected_case()
+        if case is None:
+            return ""
+        return " ".join(text for text, _bg, _fg in self._badges(case))
+
+    def repaint_theme(self, t) -> None:
+        """Rebuild every colour-bearing widget after a theme switch."""
+        try:
+            self._rebuild_kpis()
+            self._render_list()
+            self._apply_static_theme(t)
+            self._render_detail()
+            if self._toast_label is not None:
+                self._toast_label.setStyleSheet(self._toast_qss(t))
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------
+    # Shell
+    # ------------------------------------------------------------------
 
     def _build_shell(self) -> None:
-        t = _t()
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(16, 10, 16, 10)
-        outer.setSpacing(8)
+        outer.setContentsMargins(16, 8, 16, 8)
+        outer.setSpacing(7)
 
         header = QHBoxLayout()
         header.addWidget(_lbl("GST Notices & Orders", 15, bold=True))
         header.addStretch(1)
-        refresh_btn = _btn("Refresh", "secondary", height=32)
-        refresh_btn.clicked.connect(self.refresh)
-        header.addWidget(refresh_btn)
+        self._refresh_btn = _btn("Refresh", "secondary", height=30)
+        self._refresh_btn.clicked.connect(self.refresh)
+        header.addWidget(self._refresh_btn)
+        self._export_btn = _btn("Export table", "outline", height=30)
+        self._export_btn.setToolTip("Save the table as a CSV file")
+        self._export_btn.clicked.connect(self._export_table)
+        header.addWidget(self._export_btn)
         outer.addLayout(header)
 
-        kpi_row = QHBoxLayout()
-        kpi_row.setSpacing(6)
-        for key, caption in _KPIS:
-            card = QFrame()
-            card.setStyleSheet(
-                f"QFrame{{background:{t.bg_table_alt};border:1px solid {t.border};"
-                f"border-radius:8px;}}")
-            box = QVBoxLayout(card)
-            box.setContentsMargins(10, 5, 10, 5)
-            box.setSpacing(0)
-            box.addWidget(_lbl(caption, 9, color=t.text_muted))
-            value = _lbl("0", 14, bold=True)
-            box.addWidget(value)
-            self._kpi_values[key] = value
-            kpi_row.addWidget(card, 1)
-        outer.addLayout(kpi_row)
+        self._kpi_host = QWidget()
+        self._kpi_outer = QVBoxLayout(self._kpi_host)
+        self._kpi_outer.setContentsMargins(0, 0, 0, 0)
+        self._kpi_outer.setSpacing(7)
+        outer.addWidget(self._kpi_host)
+        self._rebuild_kpis()
+
+        self._kpi_pill = QFrame()
+        pill = QHBoxLayout(self._kpi_pill)
+        pill.setContentsMargins(8, 2, 4, 2)
+        pill.setSpacing(4)
+        self._kpi_pill_label = _lbl("", 10, bold=True, color=_t().accent)
+        pill.addWidget(self._kpi_pill_label)
+        pill.addStretch(1)
+        self._kpi_clear_btn = QPushButton("\u2715")
+        self._kpi_clear_btn.setFlat(True)
+        self._kpi_clear_btn.setFixedSize(18, 18)
+        self._kpi_clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._kpi_clear_btn.setToolTip("Clear the KPI filter")
+        self._kpi_clear_btn.clicked.connect(self._clear_kpi_filter)
+        pill.addWidget(self._kpi_clear_btn)
+        self._kpi_pill.setVisible(False)
+        outer.addWidget(self._kpi_pill)
 
         filters = QHBoxLayout()
         self._search = QLineEdit()
@@ -148,10 +339,8 @@ class GstProceedingsWorkspace(QWidget):
         left_lay.setContentsMargins(0, 0, 0, 0)
         left_lay.setSpacing(6)
 
-        self._table = QTableWidget(0, 8)
-        self._table.setHorizontalHeaderLabels(
-            ["Issued", "Client / GSTIN", "Type", "Description",
-             "ARN / Reference", "Due", "Amount", "Status"])
+        self._table = QTableWidget(0, len(_COLUMNS))
+        self._table.setHorizontalHeaderLabels(list(_COLUMNS))
         self._table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self._table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self._table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
@@ -160,97 +349,153 @@ class GstProceedingsWorkspace(QWidget):
         header_view = self._table.horizontalHeader()
         header_view.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         header_view.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        self._table.setColumnWidth(0, 92)
-        self._table.setColumnWidth(1, 170)
-        self._table.setColumnWidth(2, 82)
-        self._table.setColumnWidth(4, 136)
-        self._table.setColumnWidth(5, 92)
-        self._table.setColumnWidth(6, 92)
-        self._table.setColumnWidth(7, 82)
-        left_lay.addWidget(self._table, 3)
-
-        self._history_title = _lbl("Proceedings history", 11, bold=True)
-        left_lay.addWidget(self._history_title)
-        self._history = QTableWidget(0, 5)
-        self._history.setHorizontalHeaderLabels(
-            ["#", "Reference", "Proceeding / task description",
-             "Issued", "Status"])
-        self._history.setSelectionBehavior(
-            QTableWidget.SelectionBehavior.SelectRows)
-        self._history.setSelectionMode(
-            QTableWidget.SelectionMode.SingleSelection)
-        self._history.setEditTriggers(
-            QTableWidget.EditTrigger.NoEditTriggers)
-        self._history.verticalHeader().setVisible(False)
-        self._history.itemSelectionChanged.connect(self._on_history_selection)
-        hdr = self._history.horizontalHeader()
-        hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        self._history.setColumnWidth(0, 28)
-        self._history.setColumnWidth(1, 150)
-        self._history.setColumnWidth(3, 95)
-        self._history.setColumnWidth(4, 80)
-        self._history.setMinimumHeight(110)
-        left_lay.addWidget(self._history, 2)
+        for column, width in ((0, 92), (1, 150), (2, 82), (4, 150),
+                              (5, 92), (6, 92), (7, 92), (8, 84)):
+            self._table.setColumnWidth(column, width)
+        left_lay.addWidget(self._table, 1)
         splitter.addWidget(left)
 
         self._detail = QWidget()
-        detail_layout = QVBoxLayout(self._detail)
-        detail_layout.setContentsMargins(12, 4, 4, 4)
-        detail_layout.setSpacing(6)
-        self._detail_title = _lbl("Select a notice", 14, bold=True)
-        self._detail_title.setWordWrap(True)
-        detail_layout.addWidget(self._detail_title)
-        self._detail_meta = QLabel("")
-        self._detail_meta.setWordWrap(True)
-        self._detail_meta.setStyleSheet(
-            f"color:{t.text_muted};background:transparent;")
-        detail_layout.addWidget(self._detail_meta)
-        self._detail_body = QLabel("")
-        self._detail_body.setWordWrap(True)
-        self._detail_body.setTextInteractionFlags(
-            Qt.TextInteractionFlag.TextSelectableByMouse)
-        detail_layout.addWidget(self._detail_body)
-
-        detail_layout.addWidget(_lbl("Attachments", 11, bold=True))
-        self._files = QListWidget()
-        self._files.itemDoubleClicked.connect(self._open_item)
-        detail_layout.addWidget(self._files, 1)
-
-        buttons = QHBoxLayout()
-        self._open_file_btn = _btn("Open File", "primary", height=32)
-        self._open_file_btn.clicked.connect(self._open_selected_file)
-        self._open_folder_btn = _btn("Open Folder", "secondary", height=32)
-        self._open_folder_btn.clicked.connect(self._open_case_folder)
-        buttons.addWidget(self._open_file_btn)
-        buttons.addWidget(self._open_folder_btn)
-        buttons.addStretch(1)
-        detail_layout.addLayout(buttons)
+        self._detail_layout = QVBoxLayout(self._detail)
+        self._detail_layout.setContentsMargins(12, 4, 4, 4)
+        self._detail_layout.setSpacing(8)
         splitter.addWidget(self._detail)
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 2)
         outer.addWidget(splitter, 1)
 
+        self._toast_label = QLabel("", self)
+        self._toast_label.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self._toast_label.setVisible(False)
+        self._toast_label.raise_()
+
+        self._apply_static_theme(_t())
+
+    def _apply_static_theme(self, t) -> None:
+        self._kpi_pill.setStyleSheet(
+            f"QFrame {{ background:{t.accent_light}; border:none;"
+            f"border-radius:9px; }}")
+        self._kpi_clear_btn.setStyleSheet(
+            f"QPushButton {{ background:transparent; border:none;"
+            f"color:{t.accent}; font-size:10px; padding:0; }}"
+            f"QPushButton:hover {{ color:{t.accent_hover}; }}")
+        self._table.setStyleSheet(
+            f"QTableWidget {{ background:{t.bg_table};"
+            f"alternate-background-color:{t.bg_table_alt};"
+            f"gridline-color:{t.grid}; border:1px solid {t.border};"
+            f"border-radius:8px; }}"
+            f"QHeaderView::section {{ background:{t.bg_header};"
+            f"color:{t.text_muted}; font-weight:bold; border:none;"
+            f"border-bottom:1px solid {t.border}; padding:5px; }}"
+            f"QTableWidget::item:selected {{ background:{t.row_selected_bg};"
+            f"color:{t.row_selected_fg}; }}")
+        self._search.setStyleSheet(
+            f"QLineEdit {{ background:{t.bg_input}; color:{t.text_primary};"
+            f"border:1px solid {t.border}; border-radius:6px; padding:4px 9px;"
+            f"font-size:12px; }}"
+            f"QLineEdit:focus {{ border-color:{t.border_focus}; }}")
+        for combo in (self._status_filter, self._type_filter):
+            combo.setStyleSheet(
+                f"QComboBox {{ background:{t.bg_input}; color:{t.text_primary};"
+                f"border:1px solid {t.border}; border-radius:6px; padding:3px 8px;"
+                f"font-size:11px; }}")
+        if self._toast_label is not None:
+            self._toast_label.setStyleSheet(self._toast_qss(t))
+
+    @staticmethod
+    def _toast_qss(t) -> str:
+        return (
+            f"background:{t.bg_panel}; border:1px solid {t.border};"
+            f"border-radius:8px; padding:6px 14px; color:{t.text_primary};"
+            f"font-size:11px; font-weight:600;")
+
+    # ------------------------------------------------------------------
+    # KPI cards
+    # ------------------------------------------------------------------
+
+    def _rebuild_kpis(self) -> None:
+        _clear_layout(self._kpi_outer)
+        self._kpi_cards = {}
+        self._kpi_values = {}
+        t = _t()
+        rows = (KPI_SPECS[:7], KPI_SPECS[7:])
+        for specs in rows:
+            row = QHBoxLayout()
+            row.setSpacing(7)
+            for key, caption, hint, token in specs:
+                accent = getattr(t, token)
+                card = ClickableCard()
+                card.setObjectName("GstKpi")
+                card.setFixedHeight(52)
+                card.setToolTip(hint)
+                card.setSizePolicy(QSizePolicy.Policy.Expanding,
+                                   QSizePolicy.Policy.Fixed)
+                card.setStyleSheet(
+                    f"QFrame#GstKpi {{ background:{t.bg_panel};"
+                    f"border:1px solid {t.border}; border-radius:9px; }}"
+                    f"QFrame#GstKpi:hover {{ border-color:{accent}; }}")
+                card.clicked.connect(lambda k=key: self._on_kpi(k))
+                body = QVBoxLayout(card)
+                body.setContentsMargins(10, 4, 10, 4)
+                body.setSpacing(0)
+                caption_label = _lbl(caption, 9, color=t.text_muted)
+                caption_label.setAttribute(
+                    Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+                body.addWidget(caption_label)
+                number = _lbl("0", 16, bold=True, color=accent)
+                number.setAttribute(
+                    Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+                body.addWidget(number)
+                self._kpi_cards[key] = card
+                self._kpi_values[key] = number
+                row.addWidget(card, 1)
+            self._kpi_outer.addLayout(row)
+        self._refresh_kpis()
+
     def _refresh_kpis(self) -> None:
-        counts = dict(kpis(self._cases))
-        today = date.today()
-        due7 = 0
-        demand = 0.0
-        for case in self._cases:
-            demand += amount_value(case)
-            if case.status in ("Closed", "Replied"):
-                continue
-            due = _parse_date(case.due)
-            if due is not None and 0 <= (due - today).days <= 7:
-                due7 += 1
-        counts["due7"] = due7
-        counts["demand"] = demand
+        snapshot = kpis(self._cases)
         for key, label in self._kpi_values.items():
-            value = counts.get(key, 0)
+            value = snapshot.get(key, 0)
             if key == "demand":
-                label.setText(f"₹{value:,.0f}")
+                label.setText(f"\u20b9{_inr(value)}")
             else:
                 label.setText(str(value))
+
+    def _on_kpi(self, key: str) -> None:
+        self._kpi_filter = None if self._kpi_filter == key else key
+        self._update_kpi_pill()
+        self._render_list()
+        self._switch_tab(_KPI_TABS.get(key, "overview"))
+
+    def _clear_kpi_filter(self) -> None:
+        self._kpi_filter = None
+        self._update_kpi_pill()
+        self._render_list()
+
+    def _update_kpi_pill(self) -> None:
+        capsules = {key: caption for key, caption, _hint, _tkn in KPI_SPECS}
+        if self._kpi_filter:
+            self._kpi_pill_label.setText(
+                f"KPI: {capsules.get(self._kpi_filter, 'Filter')} \u2715")
+            self._kpi_pill.setVisible(True)
+        else:
+            self._kpi_pill.setVisible(False)
+
+    def _reset_filters(self) -> None:
+        self._kpi_filter = None
+        self._update_kpi_pill()
+        self._search.clear()
+        for combo in (self._status_filter, self._type_filter):
+            combo.blockSignals(True)
+            combo.setCurrentIndex(0)
+            combo.blockSignals(False)
+
+    def kpi_filter(self) -> str:
+        return self._kpi_filter or ""
+
+    # ------------------------------------------------------------------
+    # Table
+    # ------------------------------------------------------------------
 
     def _refresh_type_filter(self) -> None:
         if not hasattr(self, "_type_filter"):
@@ -268,208 +513,755 @@ class GstProceedingsWorkspace(QWidget):
         self._type_filter.blockSignals(False)
 
     def _filtered(self) -> list[GstCase]:
-        status = self._status_filter.currentText() if hasattr(self, "_status_filter") else "All"
+        status = (self._status_filter.currentText()
+                  if hasattr(self, "_status_filter") else "All")
         search = self._search.text() if hasattr(self, "_search") else ""
-        cases = filter_cases(
-            self._cases, search, "" if status == "All" else status)
-        kind = self._type_filter.currentData() if hasattr(self, "_type_filter") else ""
-        if kind:
-            cases = [case for case in cases if case.notice_type == kind]
-        return cases
+        kind = (self._type_filter.currentData()
+                if hasattr(self, "_type_filter") else "") or ""
+        return filter_cases(self._cases, search,
+                            "" if status == "All" else status,
+                            kind, self._kpi_filter or "")
 
     def _render_list(self) -> None:
         cases = self._filtered()
+        self._row_cases = {row: case for row, case in enumerate(cases)}
+        self._table.blockSignals(True)
         self._table.setRowCount(0)
-        self._row_cases = {}
         for row, case in enumerate(cases):
             self._table.insertRow(row)
             client = case.client_name or case.client_key
             if case.gstin:
                 client = f"{client}\n{case.gstin}"
-            amount = f"₹{case.amount}" if amount_value(case) else "—"
             values = (
-                case.issued or "—",
+                _dash(case.display_issued),
                 client,
                 case.notice_type or "Notice",
-                case.description or "—",
-                case.case_id or case.ref_id or "—",
-                case.due or "—",
-                amount,
+                case.description or "\u2014",
+                case.case_id or case.ref_id or case.app_def_id or "\u2014",
+                _dash(case.display_due),
+                f"\u20b9{case.amount}" if amount_value(case) else "\u2014",
                 case.status,
+                f"{len(case.chains)} in chain" if len(case.chains) > 1 else "",
             )
             for col, value in enumerate(values):
                 item = QTableWidgetItem(str(value))
-                item.setToolTip(str(value).replace("\n", " · "))
+                item.setToolTip(self._cell_tooltip(case, col, str(value)))
                 if col == 7:
                     item.setForeground(self._status_color(case.status))
                 self._table.setItem(row, col, item)
-            self._row_cases[row] = case
         self._table.resizeRowsToContents()
+        self._table.blockSignals(False)
 
         if self._selected_id in {case.id for case in cases}:
             self._select_row_for_case(self._selected_id)
         elif cases:
-            self._selected_id = cases[0].id
-            self._select_row_for_case(self._selected_id)
+            self._select_row_for_case(cases[0].id)
         else:
             self._selected_id = ""
             self._render_detail()
-            self._render_history(None)
+
+    @staticmethod
+    def _cell_tooltip(case: GstCase, col: int, value: str) -> str:
+        if col == 0 and case.issued_raw and case.issued_raw != case.display_issued:
+            return f"{value}\nPortal: {case.issued_raw}"
+        if col == 5 and case.due_raw and case.due_raw != case.display_due:
+            return f"{value}\nPortal: {case.due_raw}"
+        return value.replace("\n", " · ")
 
     def _status_color(self, status: str) -> QColor:
-        t = _t()
-        return {
-            "Open": QColor(t.accent_it),
-            "Overdue": QColor(t.error),
-            "Replied": QColor(t.success),
-            "Closed": QColor(t.text_muted),
-        }.get(status, QColor(t.text_primary))
+        _bg, fg = _status_tint(status)
+        return QColor(fg)
 
     def _select_row_for_case(self, case_id: str) -> None:
-        for row, case in self._row_cases.items():
+        for row, case in (getattr(self, "_row_cases", None) or {}).items():
             if case.id == case_id:
                 self._table.blockSignals(True)
                 self._table.selectRow(row)
                 self._table.blockSignals(False)
                 self._selected_id = case_id
                 self._render_detail()
-                self._render_history(case)
                 return
+
+    def _row_case_id(self, row: int) -> str:
+        case = (getattr(self, "_row_cases", None) or {}).get(row)
+        return case.id if case is not None else ""
 
     def _on_selection(self) -> None:
         rows = {index.row() for index in self._table.selectedIndexes()}
         if not rows:
             return
-        case = self._row_cases.get(min(rows))
-        if case is not None:
-            self._selected_id = case.id
-            self._render_detail()
-            self._render_history(case)
-
-    def _render_history(self, case) -> None:
-        if not hasattr(self, "_history"):
-            return
-        self._history.blockSignals(True)
-        self._history.setRowCount(0)
-        if case is None:
-            self._history_title.setText("Proceedings history")
-            self._history.blockSignals(False)
-            return
-        group = group_for_case(self._cases, case)
-        rows = group["cases"] if group else [case]
-        key = group["key"] if group else (case.case_id or case.ref_id)
-        self._history_title.setText(
-            f"Proceedings history ({len(rows)} record"
-            f"{'' if len(rows) == 1 else 's'}"
-            + (f" under {key}" if key else "") + ")")
-        for row, item_case in enumerate(rows, start=1):
-            self._history.insertRow(row - 1)
-            values = (
-                str(row),
-                item_case.ref_id or "—",
-                item_case.description or item_case.title,
-                item_case.issued or "—",
-                item_case.status,
-            )
-            for col, value in enumerate(values):
-                cell = QTableWidgetItem(value)
-                cell.setToolTip(value)
-                if col == 0:
-                    cell.setData(Qt.ItemDataRole.UserRole, item_case.id)
-                if col == 4:
-                    cell.setForeground(self._status_color(item_case.status))
-                self._history.setItem(row - 1, col, cell)
-        self._history.resizeRowsToContents()
-        self._history.blockSignals(False)
-
-    def _on_history_selection(self) -> None:
-        rows = {index.row() for index in self._history.selectedIndexes()}
-        if not rows:
-            return
-        cell = self._history.item(min(rows), 0)
-        if cell is None:
-            return
-        case_id = cell.data(Qt.ItemDataRole.UserRole)
-        if case_id in self._case_by_id:
+        case_id = self._row_case_id(min(rows))
+        if case_id and case_id != self._selected_id:
             self._selected_id = case_id
-            self._select_row_for_case(case_id)
-            self._render_history(self._case_by_id[case_id])
+            self._render_detail()
 
     def _selected_case(self) -> GstCase | None:
         return self._case_by_id.get(self._selected_id)
 
+    def _scroll_to_case(self, case_id: str) -> None:
+        self.goto_case(case_id)
+
+    # ------------------------------------------------------------------
+    # Detail
+    # ------------------------------------------------------------------
+
     def _render_detail(self) -> None:
+        _clear_layout(self._detail_layout)
+        self._tab_buttons = []
+        self._stack = None
+        self._timeline = None
         case = self._selected_case()
-        self._files.clear()
         if case is None:
-            self._detail_title.setText("No GST notices downloaded yet")
-            self._detail_meta.setText(
-                "Use GST ▸ Download Documents to fetch notices and orders, or "
-                "enable GST in the auto-fetch settings.")
-            self._detail_body.setText("")
+            empty = _muted(
+                "No GST notices downloaded yet.\nUse GST ▸ Download Documents "
+                "to fetch notices and orders, or enable GST in the auto-fetch "
+                "settings.", 12)
+            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self._detail_layout.addStretch(1)
+            self._detail_layout.addWidget(empty)
+            self._detail_layout.addStretch(1)
             return
-        self._detail_title.setText(f"{case.title} — {case.client_name}")
-        meta_bits = []
-        if case.gstin:
-            meta_bits.append(f"GSTIN: {case.gstin}")
-        if case.trade_name:
-            meta_bits.append(f"Trade name: {case.trade_name}")
-        if case.ref_id:
-            meta_bits.append(f"Reference: {case.ref_id}")
-        if case.issued:
-            meta_bits.append(f"Issued: {case.issued}")
-        if case.due:
-            meta_bits.append(f"Due: {case.due}")
-        meta_bits.append(f"Status: {case.status}")
-        if case.raw_status and case.raw_status != case.status:
-            meta_bits.append(f"Portal status: {case.raw_status}")
-        if amount_value(case):
-            meta_bits.append(f"Amount: ₹{case.amount}")
-        if case.doc_id:
-            meta_bits.append(f"Document ID: {case.doc_id}")
-        if case.case_id:
-            meta_bits.append(f"Case ID: {case.case_id}")
-        if case.order_id:
-            meta_bits.append(f"Order ID: {case.order_id}")
-        if case.reply_id:
-            meta_bits.append(f"Reply ID: {case.reply_id}")
-        self._detail_meta.setText("  ·  ".join(meta_bits))
-        body = case.description or "No description shown by the portal."
-        self._detail_body.setText(body)
 
-        groups: dict[str, list[str]] = {key: [] for key, _ in _ATTACHMENT_GROUPS}
-        for doc in case.docs:
-            for rel in doc.files:
-                groups.setdefault(doc.kind, []).append(rel)
         t = _t()
-        for kind, label in _ATTACHMENT_GROUPS:
-            rels = groups.get(kind) or []
-            if not rels:
-                continue
-            header = QListWidgetItem(f"{label.upper()} ({len(rels)})")
-            header.setFlags(Qt.ItemFlag.NoItemFlags)
-            header.setForeground(QColor(t.text_muted))
-            self._files.addItem(header)
-            for rel in rels:
-                item = QListWidgetItem(f"    {os.path.basename(rel)}")
-                item.setData(Qt.ItemDataRole.UserRole,
-                             os.path.join(case.root, rel))
-                item.setToolTip(os.path.join(case.root, rel))
-                self._files.addItem(item)
-        if self._files.count() == 0:
-            self._files.addItem("No attachments were downloaded for this record.")
+        header = QFrame()
+        header.setObjectName("GstDetailHeader")
+        header.setStyleSheet(
+            f"QFrame#GstDetailHeader {{ background:{t.bg_panel};"
+            f"border:1px solid {t.border}; border-radius:10px; }}")
+        head = QVBoxLayout(header)
+        head.setContentsMargins(14, 11, 12, 11)
+        head.setSpacing(5)
 
-    def _open_item(self, item: QListWidgetItem) -> None:
-        path = item.data(Qt.ItemDataRole.UserRole)
-        if path and os.path.exists(path):
-            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+        title_row = QHBoxLayout()
+        title_row.setSpacing(6)
+        title = _lbl(f"{case.title} — {case.client_name}", 15, bold=True)
+        title.setWordWrap(True)
+        title_row.addWidget(title)
+        for badge_text, bg, fg in self._badges(case):
+            title_row.addWidget(_pill(badge_text, bg, fg))
+        title_row.addStretch(1)
+        head.addLayout(title_row)
 
-    def _open_selected_file(self) -> None:
-        item = self._files.currentItem()
-        if item is not None:
-            self._open_item(item)
+        meta_bits = self._meta_bits(case)
+        if meta_bits:
+            meta = _muted("  ·  ".join(meta_bits), 10)
+            meta.setTextInteractionFlags(
+                Qt.TextInteractionFlag.TextSelectableByMouse)
+            head.addWidget(meta)
+
+        actions = QHBoxLayout()
+        actions.setSpacing(6)
+        actions.addStretch(1)
+        # Reviewer decision B: literal Income Tax parity, both inert.
+        ai = _btn("AI Draft", "primary", height=30, min_width=76)
+        ai.clicked.connect(
+            lambda: self._toast("AI drafting is not available in this build"))
+        actions.addWidget(ai)
+        toggle = _btn("Close Case" if case.case_open else "Reopen Case",
+                      "danger" if case.case_open else "success",
+                      height=30, min_width=96)
+        toggle.clicked.connect(
+            lambda _c=False, cid=case.id, closed=case.case_open:
+            self._set_case_closed(cid, closed))
+        actions.addWidget(toggle)
+        copy_btn = _btn("Copy Case ID", "outline", height=30, min_width=96)
+        copy_btn.setEnabled(bool(case.case_id))
+        copy_btn.setToolTip(case.case_id or "The portal shows no case ID for this record")
+        copy_btn.clicked.connect(lambda _c=False, cid=case.case_id:
+                                 self._copy_case_id(cid))
+        actions.addWidget(copy_btn)
+        folder_btn = _btn("Open Folder", "outline", height=30, min_width=96)
+        folder_btn.clicked.connect(self._open_case_folder)
+        actions.addWidget(folder_btn)
+        export = _btn("Export", "outline", height=30, min_width=70)
+        export.clicked.connect(
+            lambda: self._toast("Export is not available in this build"))
+        actions.addWidget(export)
+        head.addLayout(actions)
+        self._detail_layout.addWidget(header)
+
+        tab_row = QHBoxLayout()
+        tab_row.setSpacing(4)
+        group = QButtonGroup(self)
+        group.setExclusive(True)
+        for key, label in zip(TAB_KEYS, TAB_LABELS):
+            btn = QPushButton(label)
+            btn.setCheckable(True)
+            btn.setFixedHeight(28)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setStyleSheet(
+                f"QPushButton {{ background:transparent; border:none;"
+                f"border-radius:7px; padding:0 12px; font-size:11px;"
+                f"font-weight:600; color:{t.text_muted}; }}"
+                f"QPushButton:hover {{ background:{t.bg_table_alt};"
+                f"color:{t.text_primary}; }}"
+                f"QPushButton:checked {{ color:{t.accent};"
+                f"background:{t.accent_light}; }}")
+            btn.clicked.connect(lambda _c=False, k=key: self._switch_tab(k))
+            group.addButton(btn)
+            tab_row.addWidget(btn)
+            self._tab_buttons.append(btn)
+        tab_row.addStretch(1)
+        self._detail_layout.addLayout(tab_row)
+
+        if self._active_tab not in TAB_KEYS:
+            self._active_tab = "overview"
+        stack = QStackedWidget()
+        stack.addWidget(self._build_overview(case))
+        stack.addWidget(self._build_timeline_tab(case))
+        stack.addWidget(self._build_appeals_tab(case))
+        stack.addWidget(self._build_limitations_tab(case))
+        self._stack = stack
+        self._detail_layout.addWidget(stack, 1)
+        self._switch_tab(self._active_tab)
+
+    def _badges(self, case: GstCase) -> list[tuple[str, str, str]]:
+        t = _t()
+        badges: list[tuple[str, str, str]] = []
+        if case.case_open:
+            badges.append(("CASE OPEN", t.success_bg, t.success))
+        else:
+            badges.append(("CASE CLOSED", t.bg_table_alt, t.text_muted))
+        if case.remanded:
+            badges.append(("REMANDED", t.warning_bg, t.warning))
+        if case.has_appeal_order and case.case_open:
+            badges.append(("UNDER APPEAL", t.accent_light, t.accent))
+        # The manual override is shown explicitly (reviewer decision A).
+        if case.portal_closed and case.case_open:
+            badges.append(("REOPENED BY YOU", t.accent_light, t.accent))
+        elif not case.portal_closed and not case.case_open:
+            badges.append(("MANUALLY CLOSED", t.bg_table_alt, t.text_muted))
+        return badges
+
+    @staticmethod
+    def _meta_bits(case: GstCase) -> list[str]:
+        bits = []
+        for label, value in (
+                ("GSTIN", case.gstin),
+                ("Trade name", case.trade_name),
+                ("Reference", case.reference),
+                ("Case ID", case.display_case_id),
+                ("Application Def ID", case.app_def_id if case.case_id else ""),
+                ("Issued", case.display_issued),
+                ("Due", case.display_due),
+                ("Period", " to ".join(filter(None, (case.period_from,
+                                                     case.period_to)))),
+                ("Document ID", case.doc_id),
+                ("Order ID", case.order_id),
+                ("Reply ID", case.reply_id)):
+            if value:
+                bits.append(f"{label}: {value}")
+        if amount_value(case):
+            bits.append(f"Amount: \u20b9{_inr(amount_value(case))}")
+        if case.raw_status and case.raw_status != case.status:
+            bits.append(f"Portal status: {case.raw_status}")
+        return bits
+
+    def _switch_tab(self, key: str) -> None:
+        if key not in TAB_KEYS:
+            key = "overview"
+        self._active_tab = key
+        index = TAB_KEYS.index(key)
+        if self._stack is not None:
+            self._stack.setCurrentIndex(index)
+        for position, button in enumerate(self._tab_buttons):
+            button.blockSignals(True)
+            button.setChecked(position == index)
+            button.blockSignals(False)
+
+    # -- Overview -------------------------------------------------------
+
+    def _build_overview(self, case: GstCase) -> QWidget:
+        area, layout = _scroll_panel()
+        stats = QHBoxLayout()
+        stats.setSpacing(6)
+        appeals = len([row for row in case.chains
+                       if row.has_appeal_order or row.detail_kind == "appeal-order"])
+        live = len([row for row in case.limitations
+                    if row.status in ("Open", "Due soon", "Overdue")])
+        stats.addWidget(self._mini_stat("Docs", case.file_count,
+                                        _t().text_primary), 1)
+        stats.addWidget(self._mini_stat(
+            "Appeals", appeals, _t().accent_mca,
+            lambda: self._switch_tab("appeals"),
+            "Click to see the appeal orders in the chain"), 1)
+        stats.addWidget(self._mini_stat(
+            "Live limits", live, _t().warning,
+            lambda: self._switch_tab("limitations"),
+            "Click to see every limitation date"), 1)
+        layout.addLayout(stats)
+
+        cards = QHBoxLayout()
+        cards.setSpacing(10)
+        cards.addWidget(self._client_card(case), 1)
+        cards.addWidget(self._doc_mix_card(case), 1)
+        cards.addWidget(self._chain_card(case), 1)
+        layout.addLayout(cards)
+
+        hearings = [row for row in timeline_entries(case)
+                    if row.kind in ("hearing", "adjournment")]
+        if hearings:
+            layout.addWidget(self._hearings_card(hearings))
+
+        bottom = QHBoxLayout()
+        bottom.setSpacing(10)
+        bottom.addWidget(self._spotlight_card(case), 2)
+        bottom.addWidget(self._demand_card(case), 1)
+        layout.addLayout(bottom)
+        layout.addStretch(1)
+        return area
+
+    def _mini_stat(self, label: str, value, color: str, on_click=None,
+                   hint: str = "") -> QFrame:
+        t = _t()
+        if on_click is not None:
+            box = ClickableCard()
+            box.clicked.connect(on_click)
+        else:
+            box = QFrame()
+        box.setObjectName("GstMiniStat")
+        box.setStyleSheet(
+            f"QFrame#GstMiniStat {{ background:{t.bg_table_alt};"
+            f"border:none; border-radius:7px; }}"
+            f"QFrame#GstMiniStat:hover {{ background:{t.accent_light}; }}")
+        if hint:
+            box.setToolTip(hint)
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(8, 5, 8, 5)
+        lay.setSpacing(0)
+        number = _lbl(str(value), 14, bold=True, color=color)
+        caption = _lbl(label, 9, color=t.text_muted)
+        number.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        caption.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        lay.addWidget(number)
+        lay.addWidget(caption)
+        return box
+
+    def _client_card(self, case: GstCase) -> QFrame:
+        t = _t()
+        frame, body = _panel("GstPanel")
+        body.addWidget(_lbl("Client", 11, bold=True))
+        body.addWidget(_lbl(case.client_name or case.client_key, 12, bold=True))
+        for label, value in (("GSTIN", case.gstin),
+                             ("Trade name", case.trade_name),
+                             ("Records in chain", str(len(case.chains)))):
+            if value:
+                body.addWidget(_muted(f"{label}: {value}", 10))
+        body.addStretch(1)
+        return frame
+
+    @staticmethod
+    def _document_mix(case: GstCase) -> dict:
+        counts = {kind: 0 for kind, _label in _DOC_MIX}
+        for detail in case.details or []:
+            bucket = str((detail or {}).get("bucket") or "").lower()
+            if bucket in counts:
+                counts[bucket] += 1
+        if not any(counts.values()):
+            counts["notice"] = 1
+        return counts
+
+    def _doc_mix_card(self, case: GstCase) -> QFrame:
+        t = _t()
+        frame, body = _panel("GstPanel")
+        body.addWidget(_lbl("Document mix", 11, bold=True))
+        for kind, label in _DOC_MIX:
+            row = QHBoxLayout()
+            row.setSpacing(6)
+            dot = QLabel()
+            dot.setFixedSize(8, 8)
+            dot.setStyleSheet(
+                f"background:{getattr(t, _KIND_DOT.get(kind, 'text_muted'))};"
+                f"border:none; border-radius:4px;")
+            row.addWidget(dot, 0, Qt.AlignmentFlag.AlignVCenter)
+            row.addWidget(_lbl(label, 10, color=t.text_primary))
+            row.addStretch(1)
+            row.addWidget(_lbl(str(self._document_mix(case).get(kind, 0)), 10,
+                               bold=True))
+            body.addLayout(row)
+        body.addStretch(1)
+        return frame
+
+    def _chain_card(self, case: GstCase) -> QFrame:
+        t = _t()
+        frame, body = _panel("GstPanel")
+        body.addWidget(_lbl("Linked chain", 11, bold=True))
+        group = group_for_case(self._cases, case)
+        rows = group["cases"] if group else list(case.chains or [case])
+        for other in rows:
+            link = QPushButton(
+                f"{_dash(other.display_issued)} · {other.notice_type or 'Record'}"
+                f" · {other.status}")
+            link.setFlat(True)
+            link.setCursor(Qt.CursorShape.PointingHandCursor)
+            link.setStyleSheet(
+                f"QPushButton {{ background:transparent; border:none;"
+                f"color:{t.accent}; font-size:10px; padding:0;"
+                f"text-align:left; }}"
+                f"QPushButton:hover {{ color:{t.accent_hover}; }}")
+            link.setToolTip(f"Open {other.title}")
+            link.clicked.connect(lambda _c=False, cid=other.id:
+                                 self._scroll_to_case(cid))
+            body.addWidget(link)
+        if len(rows) <= 1:
+            body.addWidget(_muted("No earlier or later records in this chain.", 9))
+        related = [other for other in self._cases
+                   if other.client_key == case.client_key
+                   and other.chain_key != case.chain_key]
+        if related:
+            body.addSpacing(4)
+            body.addWidget(_lbl("Related proceedings", 9, bold=True,
+                                color=t.text_muted))
+            for other in related[:6]:
+                link = QPushButton(f"{other.title} · {_dash(other.display_issued)}")
+                link.setFlat(True)
+                link.setCursor(Qt.CursorShape.PointingHandCursor)
+                link.setStyleSheet(
+                    f"QPushButton {{ background:transparent; border:none;"
+                    f"color:{t.accent}; font-size:9px; padding:0;"
+                    f"text-align:left; }}")
+                link.clicked.connect(lambda _c=False, cid=other.id:
+                                     self._scroll_to_case(cid))
+                body.addWidget(link)
+        body.addStretch(1)
+        return frame
+
+    def _hearings_card(self, rows) -> QFrame:
+        t = _t()
+        frame, body = _panel("GstPanel")
+        body.addWidget(_lbl("Hearings", 11, bold=True))
+        for row in rows[:8]:
+            line = QHBoxLayout()
+            line.setSpacing(6)
+            dot = QLabel()
+            dot.setFixedSize(6, 6)
+            colour = t.warning if row.kind == "hearing" else t.text_muted
+            dot.setStyleSheet(
+                f"background:{colour}; border:none; border-radius:3px;")
+            line.addWidget(dot, 0, Qt.AlignmentFlag.AlignVCenter)
+            line.addWidget(_lbl(f"{_dash(row.date_text)} · {row.title}", 10,
+                                color=t.text_primary), 1)
+            if row.note:
+                line.addWidget(_lbl(row.note, 9, color=t.text_muted))
+            body.addLayout(line)
+        body.addStretch(1)
+        return frame
+
+    def _spotlight_card(self, case: GstCase) -> ClickableCard:
+        t = _t()
+        card = ClickableCard()
+        card.setObjectName("GstSpotlight")
+        card.setStyleSheet(
+            f"QFrame#GstSpotlight {{ background:{t.accent_light};"
+            f"border:none; border-radius:10px; }}"
+            f"QFrame#GstSpotlight:hover {{ border:1px solid {t.accent}; }}")
+        card.clicked.connect(lambda: self._switch_tab("limitations"))
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(3)
+        lay.addWidget(_lbl("NEXT LIMITATION", 9, bold=True, color=t.accent))
+        rows = [row for row in case.limitations if row.status != "Satisfied"
+                and row.due_date]
+        rows.sort(key=lambda row: _parse_date(row.due_date) or date.max)
+        if not rows:
+            lay.addWidget(_lbl("No live limitation dates for this record.", 12,
+                               bold=True, color=t.text_primary))
+            lay.addWidget(limitation_note("Computed guidance, not legal advice."))
+            return card
+        nearest = rows[0]
+        lay.addWidget(_lbl(f"{nearest.title} ({nearest.provision})", 12,
+                           bold=True, color=t.text_primary))
+        detail = f"Due {nearest.due_date}"
+        parsed = _parse_date(nearest.due_date)
+        if parsed is not None:
+            days = (parsed - date.today()).days
+            if days < 0:
+                detail += f" · {abs(days)} days past"
+            else:
+                detail += f" · {days} days left"
+        lay.addWidget(_lbl(detail, 10, color=t.text_primary))
+        if nearest.basis:
+            lay.addWidget(_muted(nearest.basis, 9))
+        lay.addWidget(limitation_note("Computed guidance, not legal advice."))
+        return card
+
+    def _demand_card(self, case: GstCase) -> QFrame:
+        frame, body = _panel("GstPanel")
+        body.addWidget(_lbl("Demand", 11, bold=True))
+        total = amount_value(case)
+        body.addWidget(_lbl(f"\u20b9{_inr(total)}" if total else "\u2014", 16,
+                            bold=True))
+        breakdown = {}
+        for detail in case.details or []:
+            raw = (detail or {}).get("demand_breakdown")
+            if isinstance(raw, dict):
+                for key, value in raw.items():
+                    try:
+                        breakdown[key] = float(str(value).replace(",", ""))
+                    except (TypeError, ValueError):
+                        continue
+        if breakdown:
+            for key, value in breakdown.items():
+                row = QHBoxLayout()
+                row.addWidget(_lbl(str(key).upper(), 10))
+                row.addStretch(1)
+                row.addWidget(_lbl(f"\u20b9{_inr(value)}", 10, bold=True))
+                body.addLayout(row)
+        elif total:
+            body.addWidget(_muted(
+                "The portal gave one amount for this record, without a "
+                "CGST / SGST / IGST split.", 9))
+        else:
+            body.addWidget(_muted("Amount not shown by the portal.", 9))
+        body.addStretch(1)
+        return frame
+
+    # -- Tabs -----------------------------------------------------------
+
+    def _build_timeline_tab(self, case: GstCase) -> QWidget:
+        t = _t()
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 4, 0, 0)
+        lay.setSpacing(6)
+        add_row = QHBoxLayout()
+        self._note_edit = QLineEdit()
+        self._note_edit.setPlaceholderText(
+            "Add a dated note (DD-Mon-YYYY — note text)")
+        add_row.addWidget(self._note_edit, 1)
+        add_btn = _btn("Add", "outline", height=28, min_width=60)
+        add_btn.clicked.connect(lambda _c=False, c=case: self._add_note(c))
+        add_row.addWidget(add_btn)
+        lay.addLayout(add_row)
+        timeline = GstCaseTimeline()
+        timeline.set_entries(timeline_entries(case, self._manual_entries(case)),
+                             case.root)
+        timeline.entryActivated.connect(
+            lambda _key, c=case: self._open_first_attachment(c))
+        self._timeline = timeline
+        lay.addWidget(timeline, 1)
+        lay.addWidget(_muted(
+            "Portal documents appear in date order; notes you add here are "
+            "saved with the case and survive a refresh.", 9))
+        return page
+
+    def _build_appeals_tab(self, case: GstCase) -> QWidget:
+        t = _t()
+        area, layout = _scroll_panel()
+        rows = [row for row in case.chains
+                if row.is_order or row.detail_kind in ("order", "appeal-order",
+                                                       "remand")]
+        if not rows:
+            empty = _muted(
+                "No orders or appeal documents for this record yet.", 11)
+            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            layout.addSpacing(24)
+            layout.addWidget(empty)
+            layout.addWidget(_muted(
+                "Appeal orders appear here once the portal shows them in the "
+                "case folder.", 9))
+            layout.addStretch(1)
+            return area
+        for row in rows:
+            frame, body = _panel("GstPanel")
+            line = QHBoxLayout()
+            line.setSpacing(8)
+            kind_label = ("Appeal order" if row.detail_kind == "appeal-order"
+                          else "Remand" if row.detail_kind == "remand"
+                          else "Order")
+            line.addWidget(_lbl(kind_label, 11, bold=True))
+            line.addWidget(_pill(row.status, *_status_tint(row.status)))
+            line.addStretch(1)
+            line.addWidget(_lbl(_dash(row.display_issued), 10,
+                                color=t.text_muted))
+            body.addLayout(line)
+            if row.description:
+                body.addWidget(_muted(row.description, 10))
+            facts = [f"{label}: {value}" for label, value in (
+                ("Reference", row.reference),
+                ("Case ID", row.display_case_id),
+                ("Amount", f"\u20b9{row.amount}" if amount_value(row) else ""))
+                if value]
+            if facts:
+                body.addWidget(_muted("  ·  ".join(facts), 9))
+            layout.addWidget(frame)
+        layout.addWidget(_muted(
+            "Appeal dates are linked to the Litigation hub's case history.", 9))
+        layout.addWidget(limitation_note())
+        layout.addStretch(1)
+        return area
+
+    def _build_limitations_tab(self, case: GstCase) -> QWidget:
+        t = _t()
+        area, layout = _scroll_panel()
+        intro, intro_body = _panel("GstPanel")
+        intro_body.addWidget(_lbl("Limitation dates", 11, bold=True))
+        intro_body.addWidget(_muted(LIMITATION_NOTE, 10))
+        layout.addWidget(intro)
+        rows = list(case.limitations or [])
+        rows.sort(key=lambda row: _parse_date(row.due_date) or date.max)
+        if not rows:
+            layout.addWidget(_muted(
+                "No dates could be computed for this record — the portal did "
+                "not give the tax period or an order date.", 10))
+            layout.addStretch(1)
+            return area
+        for row in rows:
+            layout.addWidget(self._limitation_row(case, row))
+        layout.addWidget(_muted(
+            "Computed guidance for planning only. Always check the notice and "
+            "the Act — this screen is not legal advice.", 9))
+        layout.addStretch(1)
+        return area
+
+    def _limitation_row(self, case: GstCase, row) -> QFrame:
+        t = _t()
+        bg, fg = _limitation_tint(row.status)
+        frame = QFrame()
+        frame.setObjectName("GstLimitRow")
+        frame.setStyleSheet(
+            f"QFrame#GstLimitRow {{ background:{t.bg_panel};"
+            f"border:1px solid {t.border}; border-radius:8px; }}")
+        line = QHBoxLayout(frame)
+        line.setContentsMargins(10, 8, 10, 8)
+        line.setSpacing(9)
+        text_col = QVBoxLayout()
+        text_col.setSpacing(2)
+        text_col.addWidget(_lbl(f"{row.title} · {row.provision}", 10, bold=True))
+        text_col.addWidget(_lbl(
+            f"Due {row.due_date}" if row.due_date else "Date not computed", 9,
+            color=t.text_muted))
+        if row.basis:
+            basis = _muted(row.basis, 9)
+            if row.status == "Info":
+                basis.setToolTip(
+                    "The portal did not give enough detail, so this date is "
+                    "not computed.")
+            text_col.addWidget(basis)
+        line.addLayout(text_col, 1)
+        line.addWidget(_pill(row.status, bg, fg))
+        return frame
+
+    # ------------------------------------------------------------------
+    # Actions
+    # ------------------------------------------------------------------
+
+    def _set_case_closed(self, case_id: str, closed: bool) -> None:
+        """Persist a manual close/reopen, then mirror it into the hub store."""
+        state = self._vault.get_setting(_GST_CASE_STATE_KEY, {}) or {}
+        state = dict(state) if isinstance(state, dict) else {}
+        entry = state.get(case_id)
+        entry = dict(entry) if isinstance(entry, dict) else {}
+        entry["closed"] = bool(closed)
+        entry["updated"] = date.today().strftime("%d-%b-%Y")
+        case = self._case_by_id.get(case_id)
+        if case is not None:
+            entry["ref_id"] = case.ref_id or entry.get("ref_id", "")
+        state[case_id] = entry
+        self._vault.update_setting(_GST_CASE_STATE_KEY, state)
+        try:
+            from core.litigation.store import LitigationStore
+            LitigationStore(self._vault).set_case_closed(f"gst:{case_id}", closed)
+        except Exception:
+            pass
+        self.refresh()
+        self._toast("Case closed" if closed else "Case reopened")
+
+    def _copy_case_id(self, case_id: str) -> None:
+        if not case_id:
+            return
+        clipboard = QGuiApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(case_id)
+        self._toast("Case ID copied")
 
     def _open_case_folder(self) -> None:
         case = self._selected_case()
-        if case and os.path.isdir(case.root):
+        if case and case.root and os.path.isdir(case.root):
             QDesktopServices.openUrl(QUrl.fromLocalFile(case.root))
+
+    def _open_first_attachment(self, case: GstCase) -> None:
+        for doc in case.docs or []:
+            for rel in doc.files or []:
+                path = os.path.join(case.root, rel)
+                if os.path.exists(path):
+                    QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+                    return
+
+    def _manual_entries(self, case: GstCase) -> list:
+        try:
+            from core.litigation.store import LitigationStore
+            return LitigationStore(self._vault).history(f"gst:{case.id}")
+        except Exception:
+            return []
+
+    def _add_note(self, case: GstCase) -> None:
+        text = (self._note_edit.text() if hasattr(self, "_note_edit") else "")
+        text = (text or "").strip()
+        if not text:
+            return
+        date_text, _, note = text.partition("\u2014")
+        date_text = date_text.strip()
+        parsed = _parse_date(date_text)
+        if parsed is None:
+            date_text = date.today().strftime("%d-%b-%Y")
+            note = text
+        try:
+            from core.litigation.store import LitigationStore
+            LitigationStore(self._vault).add_history(
+                f"gst:{case.id}", "note", note.strip(), ts=date_text)
+        except Exception:
+            pass
+        self._note_edit.clear()
+        self._render_detail()
+        self._switch_tab("timeline")
+        self._toast("Note added")
+
+    def _export_table(self) -> None:
+        rows = cases_to_csv(self._filtered())
+        path, _selected = QFileDialog.getSaveFileName(
+            self, "Export GST table", "gst_notices.csv", "CSV files (*.csv)")
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8", newline="") as handle:
+                csv.writer(handle).writerows(rows)
+            self._toast("Table exported")
+        except OSError as exc:
+            self._toast(f"Could not save the file: {exc}")
+
+    # ------------------------------------------------------------------
+    # Toast
+    # ------------------------------------------------------------------
+
+    def _toast(self, text: str, duration: int = 2500) -> None:
+        if self._toast_label is None:
+            return
+        self._toast_seq += 1
+        seq = self._toast_seq
+        self._toast_label.setText(text)
+        self._toast_label.adjustSize()
+        self._position_toast()
+        self._toast_label.raise_()
+        self._toast_label.setVisible(True)
+        QTimer.singleShot(duration, lambda: self._hide_toast(seq))
+
+    def _hide_toast(self, seq: int) -> None:
+        if seq == self._toast_seq and self._toast_label is not None:
+            self._toast_label.setVisible(False)
+
+    def _position_toast(self) -> None:
+        if self._toast_label is None or not self._toast_label.isVisible():
+            return
+        label = self._toast_label
+        width = min(label.width(), max(0, self.width() - 40))
+        label.move(max(0, (self.width() - width) // 2),
+                   max(0, self.height() - label.height() - 18))
+
+    def resizeEvent(self, event):  # noqa: N802 - Qt API name
+        super().resizeEvent(event)
+        self._position_toast()
+
+
+__all__ = ["GstProceedingsWorkspace", "cases_to_csv", "KPI_SPECS", "TAB_KEYS",
+           "_inr"]

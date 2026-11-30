@@ -14,36 +14,50 @@ migration-safe pattern used by ``get/save_eproc_autofetch_config``. Case
 close is additionally mirrored into the legacy ``eproc_case_state`` key so the
 existing Income Tax e-Proceedings workspace reflects actions taken here.
 
-Storage shape (schema 1)::
+Storage shape (schema 2)::
 
     {
-      "schema": 1,
+      "schema": 2,
       "cases":   {"<case_uid>": {"closed": bool, "ignored": bool}},
       "docs":    {"<doc_uid>":  {"replied": bool, "ignored": bool}},
       "hearings": {"<case_uid>": ["DD-Mon-YYYY", ...]},
       "matters": [ {Matter...} ],
       "fee":     [ {FeeEntry...} ],
+      "history": {"<case_uid>": [ {"ts", "action", "label"}, ... ]},
       "itat_cases":  [ {manual ITAT case record...} ],
       "gstat_cases": [ {manual GSTAT case record...} ],
     }
+
+Schema 1 (no ``history`` key) loads unchanged: ``_normalise`` only fills the
+new key in memory, so an old vault is not rewritten until the next mutation.
+Case close is mirrored into ``eproc_case_state`` for ``it:`` uids and
+``gst_case_state`` for ``gst:`` uids, so each module's own workspace shows the
+same state the hub does.
 """
 
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
 
 from core.litigation.model import (
     FEE_KINDS,
     FEE_STATUSES,
+    HISTORY_ACTIONS,
     FeeEntry,
     Matter,
 )
 
 SETTINGS_KEY = "litigation"
 _EPROC_CASE_STATE_KEY = "eproc_case_state"
-_SCHEMA = 1
+_GST_CASE_STATE_KEY = "gst_case_state"
+_SCHEMA = 2
+_HISTORY_CAP = 200
+_TS_FMT = "%d-%b-%Y %H:%M"
 
 MODULE_IT = "it"
+MODULE_GST = "gst"
+_KNOWN_MODULES = (MODULE_IT, MODULE_GST, "tds", "mca")
 
 
 def _empty() -> dict:
@@ -54,6 +68,7 @@ def _empty() -> dict:
         "hearings": {},
         "matters": [],
         "fee": [],
+        "history": {},
         "itat_cases": [],
         "gstat_cases": [],
     }
@@ -77,12 +92,34 @@ def _normalise(raw) -> dict:
         data["itat_cases"] = [c for c in raw["itat_cases"] if isinstance(c, dict)]
     if isinstance(raw.get("gstat_cases"), list):
         data["gstat_cases"] = [c for c in raw["gstat_cases"] if isinstance(c, dict)]
+    # Schema 1 -> 2 migration: the payload only gains ``history``; the default
+    # (an empty dict) is the whole migration, nothing existing is dropped.
+    if isinstance(raw.get("history"), dict):
+        data["history"] = {
+            uid: [entry for entry in entries if isinstance(entry, dict)]
+            for uid, entries in raw["history"].items()
+            if isinstance(entries, list)
+        }
     return data
 
 
 def _native_from_uid(case_uid_value: str) -> str:
-    module, _, native = case_uid_value.partition(":")
-    return native if module == MODULE_IT else case_uid_value
+    """Strip any known module prefix (``it:``, ``gst:``, ``tds:``, ``mca:``)."""
+    module, sep, native = (case_uid_value or "").partition(":")
+    return native if sep and module in _KNOWN_MODULES else case_uid_value
+
+
+def _history_case_uid(doc_uid: str) -> str:
+    """Best-effort case uid for a document-level override.
+
+    The hub writes doc overrides as ``"<module>:<native doc id>"``, the events
+    path may pass a full event uid ``"<case>|<kind>|<native>"``. History is
+    kept on the case, so the part before the first ``|`` is used when it looks
+    like an event uid, else the doc uid itself. The doc-level truth stays in
+    ``docs``; this only feeds the per-case audit trail.
+    """
+    head, sep, _rest = (doc_uid or "").partition("|")
+    return head if sep and head else (doc_uid or "")
 
 
 class LitigationStore:
@@ -114,19 +151,43 @@ class LitigationStore:
     def set_case_closed(self, case_uid_value: str, closed: bool) -> None:
         data = self.get()
         entry = data["cases"].setdefault(case_uid_value, {})
+        changed = bool(entry.get("closed")) != bool(closed) \
+            or "closed" not in entry
         entry["closed"] = bool(closed)
+        if changed:
+            self._append_history(data, case_uid_value,
+                                 "closed" if closed else "reopened")
         self.save(data)
-        if case_uid_value.startswith(f"{MODULE_IT}:"):
-            native = _native_from_uid(case_uid_value)
-            state = self._vault.get_setting(_EPROC_CASE_STATE_KEY, {}) or {}
-            state.setdefault(native, {})["closed"] = bool(closed)
-            self._vault.update_setting(_EPROC_CASE_STATE_KEY, state)
+        if changed:
+            self._mirror_case_state(case_uid_value, bool(closed))
 
     def set_case_ignored(self, case_uid_value: str, ignored: bool) -> None:
         data = self.get()
         entry = data["cases"].setdefault(case_uid_value, {})
+        changed = bool(entry.get("ignored")) != bool(ignored) \
+            or "ignored" not in entry
         entry["ignored"] = bool(ignored)
+        if changed:
+            self._append_history(data, case_uid_value,
+                                 "ignored" if ignored else "unignored")
         self.save(data)
+
+    def _mirror_case_state(self, case_uid_value: str, closed: bool) -> None:
+        """Mirror a close/reopen into the module's own workspace key."""
+        if case_uid_value.startswith(f"{MODULE_IT}:"):
+            key = _EPROC_CASE_STATE_KEY
+        elif case_uid_value.startswith(f"{MODULE_GST}:"):
+            key = _GST_CASE_STATE_KEY
+        else:
+            return
+        native = _native_from_uid(case_uid_value)
+        state = self._vault.get_setting(key, {}) or {}
+        state = dict(state) if isinstance(state, dict) else {}
+        existing = state.get(native)
+        entry = dict(existing) if isinstance(existing, dict) else {}
+        entry["closed"] = bool(closed)
+        state[native] = entry
+        self._vault.update_setting(key, state)
 
     def case_close_overrides(self) -> dict:
         return {
@@ -143,12 +204,26 @@ class LitigationStore:
 
     def set_doc_replied(self, doc_uid: str, replied: bool) -> None:
         data = self.get()
-        data["docs"].setdefault(doc_uid, {})["replied"] = bool(replied)
+        entry = data["docs"].setdefault(doc_uid, {})
+        changed = bool(entry.get("replied")) != bool(replied) \
+            or "replied" not in entry
+        entry["replied"] = bool(replied)
+        if changed:
+            self._append_history(data, _history_case_uid(doc_uid),
+                                 "replied" if replied else "unreplied",
+                                 _native_from_uid(doc_uid))
         self.save(data)
 
     def set_doc_ignored(self, doc_uid: str, ignored: bool) -> None:
         data = self.get()
-        data["docs"].setdefault(doc_uid, {})["ignored"] = bool(ignored)
+        entry = data["docs"].setdefault(doc_uid, {})
+        changed = bool(entry.get("ignored")) != bool(ignored) \
+            or "ignored" not in entry
+        entry["ignored"] = bool(ignored)
+        if changed:
+            self._append_history(data, _history_case_uid(doc_uid),
+                                 "ignored" if ignored else "unignored",
+                                 _native_from_uid(doc_uid))
         self.save(data)
 
     def doc_overrides(self) -> dict:
@@ -173,16 +248,65 @@ class LitigationStore:
         bucket = data["hearings"].setdefault(case_uid_value, [])
         if date_label not in bucket:
             bucket.append(date_label)
+            self._append_history(data, case_uid_value, "hearing_added",
+                                 date_label)
         self.save(data)
 
     def remove_hearing(self, case_uid_value: str, date_label: str) -> None:
         data = self.get()
         bucket = data["hearings"].get(case_uid_value) or []
         data["hearings"][case_uid_value] = [d for d in bucket if d != date_label]
+        if date_label in bucket:
+            self._append_history(data, case_uid_value, "hearing_removed",
+                                 date_label)
         self.save(data)
 
     def all_hearings(self) -> dict:
         return dict(self.get()["hearings"])
+
+    # -- per-case action history (schema 2) ------------------------------
+
+    def _append_history(self, data: dict, case_uid_value: str, action: str,
+                        label: str = "", ts: str = "") -> None:
+        """Append one history entry in memory (caller calls ``save``)."""
+        if action not in HISTORY_ACTIONS or not case_uid_value:
+            return
+        history = data.setdefault("history", {})
+        if not isinstance(history, dict):
+            history = {}
+            data["history"] = history
+        bucket = history.setdefault(case_uid_value, [])
+        if not isinstance(bucket, list):
+            bucket = []
+            history[case_uid_value] = bucket
+        bucket.append({
+            "ts": (ts or "").strip() or datetime.now().strftime(_TS_FMT),
+            "action": action,
+            "label": (label or "").strip(),
+        })
+        if len(bucket) > _HISTORY_CAP:
+            del bucket[:len(bucket) - _HISTORY_CAP]
+
+    def add_history(self, case_uid_value: str, action: str, label: str = "",
+                    ts: str = "") -> None:
+        """Record one action against a case (no-op for unknown actions)."""
+        if action not in HISTORY_ACTIONS or not case_uid_value:
+            return
+        data = self.get()
+        self._append_history(data, case_uid_value, action, label, ts)
+        self.save(data)
+
+    def history(self, case_uid_value: str) -> list:
+        """Action history for one case, newest first."""
+        entries = self.get()["history"].get(case_uid_value) or []
+        return [dict(entry) for entry in reversed(entries)]
+
+    def all_history(self) -> dict:
+        """Every case's history, newest first, keyed by case uid."""
+        return {
+            uid: [dict(entry) for entry in reversed(entries)]
+            for uid, entries in self.get()["history"].items()
+        }
 
     # -- ITAT cases -----------------------------------------------------
 
@@ -198,7 +322,8 @@ class LitigationStore:
 
     def add_itat_case(self, case: dict) -> dict:
         data = self.get()
-        data.setdefault("itat_cases", []).append(case)
+        rows = data.setdefault("itat_cases", [])
+        rows.append(case)
         self.save(data)
         return case
 
@@ -321,12 +446,17 @@ class LitigationStore:
 
     def link_case(self, case_uid_value: str, matter_id: str) -> None:
         data = self.get()
+        previous = self.case_matter_id(case_uid_value)
         if matter_id:
             data["cases"].setdefault(case_uid_value, {})["matter_id"] = matter_id
         else:
             entry = data["cases"].get(case_uid_value)
             if entry is not None:
                 entry.pop("matter_id", None)
+        if (previous or "") != (matter_id or ""):
+            self._append_history(data, case_uid_value,
+                                 "linked" if matter_id else "unlinked",
+                                 matter_id or previous)
         self.save(data)
 
     def case_matter_map(self) -> dict:

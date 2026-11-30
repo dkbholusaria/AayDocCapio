@@ -67,6 +67,7 @@ class LitigationPage(QWidget):
         self._scan()
         matters = {m.id: m.title for m in self._store.matters()}
         self._dashboard.set_matter_names(matters)
+        self._dashboard.set_history(self._store.all_history())
         self._dashboard.set_data(self._cases, self._events)
         self._calendar.set_data(self._cases, self._events)
         self._matters.set_data(self._cases)
@@ -126,6 +127,7 @@ class LitigationPage(QWidget):
             add_hearing=self._add_hearing,
             on_changed=self._after_change,
             matter_options=lambda: [],
+            goto_calendar=self.goto_calendar,
         )
         self._h = handlers
         self._dashboard = LitigationDashboard(handlers)
@@ -190,13 +192,15 @@ class LitigationPage(QWidget):
         self._store.set_case_ignored(case_uid, ignored)
 
     def _ignore_event(self, eid, ignored):
-        # The eid is "<case_uid>|<kind>|<native>". Reply events map to the doc
-        # override used by the Income Tax adapter; every other kind is stored
-        # under its own eid so only that deadline is hidden.
+        # The eid is "<case_uid>|<kind>|<native>". Reply events map to the
+        # module-agnostic doc override ("<module>:<native>"), so the hub hides
+        # a GST reply exactly as it hides an Income Tax one; every other kind
+        # is stored under its own eid so only that deadline is hidden.
         case_uid, _, rest = eid.partition("|")
         kind, _, native_key = rest.partition("|")
+        prefix = f"{case_uid.split(':', 1)[0]}:" if ":" in case_uid else ""
         if kind == "reply_due":
-            self._store.set_doc_ignored(f"it:{native_key}", ignored)
+            self._store.set_doc_ignored(f"{prefix}{native_key}", ignored)
         else:
             self._store.set_doc_ignored(eid, ignored)
 
@@ -205,6 +209,10 @@ class LitigationPage(QWidget):
 
     def _add_hearing(self, case_uid, date_label):
         self._store.add_hearing(case_uid, date_label)
+
+    def goto_calendar(self, case_uid=""):
+        """Switch to the Calendar tab (the dashboard's "Show all" link)."""
+        self._switch(1)
 
     # -- theme ----------------------------------------------------------
 

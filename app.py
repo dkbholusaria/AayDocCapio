@@ -46,13 +46,23 @@ from ui.dialogs import (
     ManageYearsDialog, BatchProgressDialog, DownloadPickerDialog,
     GenerateChallansDialog, ChallanGenerationProgressDialog,
     ReturnStatusProgressDialog, ReturnStatusTab, EmailLogDialog,
-    EProceedingsDialog, EAutoFetchSettingsDialog,
+    EProceedingsDialog, EAutoFetchSettingsDialog, DeleteClientsConfirmDialog,
+)
+from core.client_delete import (
+    client_inventories, delete_clients as _cascade_delete_clients,
+    result_message,
 )
 from ui.log_history import LogHistoryDialog, LogStore
 from ui.eproceedings import EProceedingsWorkspace
 from ui.gst_proceedings import GstProceedingsWorkspace
 from ui.litigation import LitigationPage
 from automation.errors import _friendly_error
+
+# The GST tab row (built in _mk_gst_page): Actions, Download Documents,
+# Proceedings. Tests read this constant and the label list out of app.py, so
+# adding or reordering a GST tab cannot silently open the wrong screen.
+_GST_TAB_LABELS = ("Actions", "Download Documents", "Proceedings")
+_GST_TAB_PROCEEDINGS = 2      # index of "Proceedings" in _GST_TAB_LABELS
 
 sys.path.insert(0, _bundled_dir())
 
@@ -1104,6 +1114,12 @@ class AayDocCapioApp(QMainWindow):
         if getattr(self, "_litigation_page", None) is not None:
             try:
                 self._litigation_page.repaint_theme(t)
+            except Exception:
+                pass
+        gst_ws = getattr(self, "_gst_ws", None)
+        if gst_ws is not None and hasattr(gst_ws, "repaint_theme"):
+            try:
+                gst_ws.repaint_theme(t)
             except Exception:
                 pass
 
@@ -3933,6 +3949,18 @@ class AayDocCapioApp(QMainWindow):
                     page._gstat.reload()
                 except Exception as exc:
                     self.log(f"[Error] Opening GSTAT case {native_id}: {exc}")
+        elif module == "gst":
+            # B-40 WS-2: open the GST workspace on the matching record.
+            try:
+                self._nav_shell.go("gst")
+                self._switch_gst_tab(_GST_TAB_PROCEEDINGS)
+                ws = getattr(self, "_gst_ws", None)
+                if ws is not None:
+                    ws.refresh()
+                    ws.goto_case(native_id)
+            except Exception as exc:
+                self.log(f"[Error] Opening GST case {native_id}: {exc}")
+            return
 
     def _mk_mail_docs_page(self):
         page = QWidget()
@@ -4546,20 +4574,7 @@ class AayDocCapioApp(QMainWindow):
             return
         dlg = _ClientPickerDialog(self, clients, mode="delete")
         if dlg.exec() == QDialog.DialogCode.Accepted and dlg.selected_ids:
-            ids   = set(dlg.selected_ids)
-            names = [a["name"] for a in all_clients if a["id"] in ids]
-            msg   = f"Permanently delete {len(ids)} client(s)?\n\n" + "\n".join(f"\u2022 {n}" for n in names)
-            if QMessageBox.question(
-                    self, "Confirm Delete", msg,
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-               ) == QMessageBox.StandardButton.Yes:
-                for a_id in ids:
-                    self.vault.delete_assessee(a_id)
-                    self.selected_ids.discard(a_id)
-                    self._checkbox_map.pop(a_id, None)
-                self.refresh_grid()
-                self._update_count()
-                self.log(f"[Vault] {len(ids)} client(s) deleted.")
+            self._delete_clients(sorted(dlg.selected_ids))
 
 
     def _client_dialog(self, a=None):
@@ -5315,35 +5330,79 @@ class AayDocCapioApp(QMainWindow):
                          history=history, active_ay=ay_label).exec()
 
     def delete_assessee(self, assessee_id):
-        if QMessageBox.question(self, "Confirm Delete",
-            "Delete this assessee from the vault?") == QMessageBox.StandardButton.Yes:
-            try:
-                self.vault.delete_assessee(assessee_id)
-                self.selected_ids.discard(assessee_id)
-                self.log("[Vault] Assessee deleted.")
-                self.refresh_grid()
-            except Exception as e:
-                QMessageBox.critical(self, "Error", f"Failed to delete: {e}")
+        self._delete_clients([assessee_id])
 
     def delete_selected(self):
-        n = len(self.selected_ids)
-        if not n:
+        if self.selected_ids:
+            self._delete_clients(sorted(self.selected_ids))
+
+    def chosen_output_root(self) -> str:
+        """The download root in use, for the cascade-delete folder handling."""
+        if hasattr(self, "dir_lbl") and self.dir_lbl is not None:
+            text = (self.dir_lbl.text() or "").strip()
+            if text:
+                return text
+        try:
+            return self.vault.get_setting("download_root_dir", "") or ""
+        except Exception:
+            return ""
+
+    def _delete_clients(self, assessee_ids):
+        """One delete path for the context menu, bulk selection and Client Master.
+
+        Deleting a client also clears its litigation matters and fees, its
+        case/document/hearing notes, its GST and Income Tax proceedings flags,
+        its download and run history, and moves or erases its folder in the
+        download folder (the shared confirmation asks which).
+        """
+        ids = [str(i) for i in (assessee_ids or []) if i]
+        if not ids:
             return
-        if QMessageBox.question(self, "Confirm Bulk Delete",
-                f"Delete {n} selected assessee{'s' if n > 1 else ''} from the vault?\n\nThis cannot be undone."
-                ) != QMessageBox.StandardButton.Yes:
+        root = self.chosen_output_root()
+        log_store = getattr(self, "log_store", None)
+        try:
+            rows = client_inventories(self.vault, ids, root=root,
+                                      log_store=log_store)
+        except Exception as exc:
+            QMessageBox.critical(self, "Error", f"Could not look up the client: {exc}")
             return
-        errors = []
-        for a_id in list(self.selected_ids):
-            try:
-                self.vault.delete_assessee(a_id)
-            except Exception as e:
-                errors.append(str(e))
-        self.selected_ids.clear()
-        self.log(f"[Vault] {n} assessee{'s' if n > 1 else ''} deleted.")
-        if errors:
-            QMessageBox.warning(self, "Partial Delete", f"{len(errors)} deletion(s) failed:\n" + "\n".join(errors))
+        if not rows:
+            return
+        dlg = DeleteClientsConfirmDialog(self, rows, root)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        try:
+            reports = _cascade_delete_clients(
+                self.vault, ids, root=root, permanent=bool(dlg.permanent),
+                quarantine=True, log_store=log_store)
+        except Exception as exc:
+            QMessageBox.critical(self, "Error", f"Failed to delete: {exc}")
+            return
+        for a_id in ids:
+            self.selected_ids.discard(a_id)
+            getattr(self, "_checkbox_map", {}).pop(a_id, None)
+        removed = sum(1 for r in reports if r.roster_removed)
+        if removed:
+            self.log(f"[Vault] {removed} client(s) deleted.")
         self.refresh_grid()
+        if hasattr(self, "_update_count"):
+            self._update_count()
+        self._refresh_open_follow_views()
+        title, body, has_warnings = result_message(reports)
+        if has_warnings:
+            QMessageBox.warning(self, title, body)
+        else:
+            QMessageBox.information(self, title, body)
+
+    def _refresh_open_follow_views(self):
+        """Refresh the workspaces that still show deleted clients' cases."""
+        for attr in ("_eproc_ws", "_gst_ws", "_litigation_page"):
+            ws = getattr(self, attr, None)
+            if ws is not None and hasattr(ws, "refresh"):
+                try:
+                    ws.refresh()
+                except Exception as exc:
+                    self.log(f"[Error] Refresh after delete failed: {exc}")
 
     # ── Settings ──────────────────────────────────────────────────────────────
 

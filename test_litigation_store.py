@@ -115,3 +115,147 @@ def test_delete_matter_removes_its_fees():
         assert store.fees() == []
     finally:
         tmp.cleanup()
+
+
+# ---------------------------------------------------------------------------
+# B-40 / WS-2 — schema 2 and the per-case action history
+# ---------------------------------------------------------------------------
+
+def test_schema_two_migration_keeps_v1_data():
+    from core.litigation.store import _normalise
+    schema_one = {
+        "schema": 1,
+        "cases": {"gst:GSTLOGIN01:01": {"closed": True}},
+        "docs": {"gst:GSTLOGIN01:01": {"replied": True}},
+        "hearings": {"it:AABCP1234F:01": ["15-Dec-2026"]},
+        "matters": [{"id": "m_x", "title": "Sample matter"}],
+        "fee": [{"id": "f_x", "amount": 1000}],
+    }
+    data = _normalise(schema_one)
+    assert data["schema"] == 2
+    assert data["history"] == {}
+    for key in ("cases", "docs", "hearings", "matters", "fee"):
+        assert data[key] == schema_one[key]
+
+
+def test_schema_one_vault_loads_without_rewrite():
+    tmp, store, vault = _store()
+    try:
+        vault.update_setting("litigation", {"schema": 1, "cases": {}})
+        assert store.history("gst:GSTLOGIN01:01") == []
+        assert store.all_history() == {}
+        # Reading did not rewrite the stored payload.
+        assert vault.get_setting("litigation", {})["schema"] == 1
+    finally:
+        tmp.cleanup()
+
+
+def test_close_reopen_records_history():
+    tmp, store, _ = _store()
+    try:
+        uid = "gst:GSTLOGIN01:01"
+        store.set_case_closed(uid, True)
+        store.set_case_closed(uid, False)
+        entries = store.history(uid)
+        assert [e["action"] for e in entries] == ["reopened", "closed"]
+        assert all(e["ts"] for e in entries)
+    finally:
+        tmp.cleanup()
+
+
+def test_unchanged_value_records_no_history():
+    tmp, store, _ = _store()
+    try:
+        uid = "gst:GSTLOGIN01:01"
+        store.set_case_closed(uid, True)
+        store.set_case_closed(uid, True)
+        assert len(store.history(uid)) == 1
+        store.set_doc_ignored("gst:GSTLOGIN01:01", True)
+        store.set_doc_ignored("gst:GSTLOGIN01:01", True)
+        assert [e["action"] for e in store.history(uid)] == ["ignored", "closed"]
+    finally:
+        tmp.cleanup()
+
+
+def test_set_case_closed_mirrors_gst_key_and_keeps_it_key():
+    tmp, store, vault = _store()
+    try:
+        store.set_case_closed("gst:GSTLOGIN01:01", True)
+        assert vault.get_setting("gst_case_state", {})[
+            "GSTLOGIN01:01"]["closed"] is True
+        store.set_case_closed("it:AABCP1234F:01", True)
+        assert vault.get_setting("eproc_case_state", {})[
+            "AABCP1234F:01"]["closed"] is True
+        # GST never leaks into the Income Tax key.
+        assert "GSTLOGIN01:01" not in vault.get_setting("eproc_case_state", {})
+    finally:
+        tmp.cleanup()
+
+
+def test_doc_ignored_and_replied_record_history():
+    tmp, store, _ = _store()
+    try:
+        uid = "gst:GSTLOGIN01:01"
+        store.set_doc_ignored(f"{uid}|reply_due|{uid}", True)
+        store.set_doc_replied(f"{uid}", True)
+        actions = [e["action"] for e in store.history(uid)]
+        assert actions == ["replied", "ignored"]
+        store.set_doc_ignored(f"{uid}|reply_due|{uid}", False)
+        assert store.history(uid)[0]["action"] == "unignored"
+    finally:
+        tmp.cleanup()
+
+
+def test_history_cap_and_strip_module_prefix():
+    from core.litigation.store import _HISTORY_CAP, _native_from_uid
+    tmp, store, _ = _store()
+    try:
+        uid = "gst:GSTLOGIN01:01"
+        for n in range(250):
+            store.add_history(uid, "note", f"note {n}")
+        entries = store.history(uid)
+        assert len(entries) == _HISTORY_CAP == 200
+        assert entries[0]["label"] == "note 249"      # newest first
+        assert all(e["label"] != "note 0" for e in entries)
+        assert _native_from_uid("gst:GSTLOGIN01:01") == "GSTLOGIN01:01"
+        assert _native_from_uid("bare") == "bare"
+    finally:
+        tmp.cleanup()
+
+
+def test_unknown_action_is_ignored():
+    tmp, store, _ = _store()
+    try:
+        store.add_history("gst:GSTLOGIN01:01", "teleported", "x")
+        assert store.history("gst:GSTLOGIN01:01") == []
+    finally:
+        tmp.cleanup()
+
+
+def test_unified_case_new_fields_default_and_format_action():
+    from core.litigation.model import UnifiedCase, format_action
+    case = UnifiedCase("gst:GSTLOGIN01:01", "gst", "GSTLOGIN01:01",
+                       "GSTLOGIN01", "Sample Client", "DRC-01", "", "Open",
+                       "Low", "notice")
+    assert (case.issued, case.due, case.limitation) == ("", "", "")
+    assert case.issued_date is None and case.due_date is None
+    assert case.has_limitation is False
+    assert format_action({"ts": "05-Nov-2026 10:00", "action": "closed"}) \
+        == "05-Nov-2026 · Case closed"
+    assert format_action({"ts": "05-Nov-2026 10:00", "action": "note",
+                          "label": "waiting for the order"}) \
+        == "05-Nov-2026 · Note — waiting for the order"
+
+
+def test_link_and_hearing_record_history():
+    tmp, store, _ = _store()
+    try:
+        uid = "gst:GSTLOGIN01:01"
+        matter = store.add_matter("GSTLOGIN01", "Sample Client", "Matter")
+        store.link_case(uid, matter.id)
+        store.add_hearing(uid, "15-Dec-2026")
+        store.remove_hearing(uid, "15-Dec-2026")
+        assert [e["action"] for e in store.history(uid)] == [
+            "hearing_removed", "hearing_added", "linked"]
+    finally:
+        tmp.cleanup()

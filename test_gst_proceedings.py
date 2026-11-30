@@ -10,8 +10,11 @@ from automation.gst.notices import (
     normalise_rows,
     notice_key,
     merge_meta,
+    merge_api_rows,
     load_meta,
     _field_for_header,
+    _pick,
+    distinct_id,
     _responded,
     _is_order,
     sanitize_name,
@@ -22,9 +25,10 @@ from ui.gst_proceedings_model import (
     filter_cases,
     kpis,
     _parse_date,
+    _display_date,
 )
 from core.litigation.adapters.gst import GstAdapter
-from core.litigation.model import MODULE_GST
+from core.litigation.model import EVENT_REPLY, MODULE_GST
 
 
 def _row(**cells):
@@ -48,6 +52,27 @@ def test_header_mapping_aliases():
     assert _field_for_header("Ref. No.") == "ref_id"
     assert _field_for_header("GSTIN/UIN") == "gstin"
     assert _field_for_header("Unknown Column") == ""
+    # Due-date headers used to land on issued_on because "date" matched first.
+    for header in ("Due Date", "Reply Due Date", "Notice/Order Due Date",
+                   "Notice/Order Reply Due Date", "Due Dt",
+                   "Notice/Order Due Date (DD-MM-YYYY)"):
+        assert _field_for_header(header) == "due_date", header
+    assert _field_for_header("Case ID") == "case_id"
+    assert _field_for_header("CaseID") == "case_id"
+    assert _field_for_header("Application Def ID") == "app_def_id"
+    assert _field_for_header("Demand Order ID") == "ref_id"
+    assert _field_for_header("ARN") == "ref_id"
+    assert _field_for_header("Date") == "issued_on"
+    assert _field_for_header("Section/Act") == "section"
+
+
+def test_header_aliases_are_unique_per_field():
+    from automation.gst.notices import _HEADER_ALIASES
+    seen = {}
+    for field, aliases in _HEADER_ALIASES.items():
+        for alias in aliases:
+            assert alias not in seen, f"{alias!r} in {seen.get(alias)} and {field}"
+            seen[alias] = field
 
 
 def test_normalise_rows_basic():
@@ -162,6 +187,10 @@ def test_parse_date_formats():
     assert _parse_date("01-Jan-2026") == date(2026, 1, 1)
     assert _parse_date("2026-01-01") == date(2026, 1, 1)
     assert _parse_date("") is None
+    assert _parse_date("17 Nov 2025") == date(2025, 11, 17)
+    assert _parse_date("17-Nov-25") == date(2025, 11, 17)
+    assert _parse_date("2025-11-17 10:00:00") == date(2025, 11, 17)
+    assert _parse_date("As Applicable*") is None
 
 
 def test_gst_adapter_builds_case_and_reply_event():
@@ -177,17 +206,299 @@ def test_gst_adapter_builds_case_and_reply_event():
         assert len(cases) == 1
         assert cases[0].module == MODULE_GST
         events = adapter.collect_events(cases, _FakeStore(), today=date(2026, 2, 1))
-        assert len(events) == 1
-        assert events[0].date == date(2026, 3, 1)
-        assert events[0].visible is True
+        # B-40 WS-2 adds one limitation event per computed clock; the reply
+        # event is still exactly one per case.
+        replies = [e for e in events if e.kind == EVENT_REPLY]
+        assert len(replies) == 1
+        assert replies[0].date == date(2026, 3, 1)
+        assert replies[0].visible is True
+        assert all(e.module == MODULE_GST for e in events)
+
+
+# ---------------------------------------------------------------------------
+# B-40 / WS-1 regression tests — headers, ids, dates, legacy meta
+# ---------------------------------------------------------------------------
+
+def test_due_date_header_is_not_ingested_as_issued():
+    rows = normalise_rows([{
+        "cells": {"Notice/Order Type": "ASMT-10", "Reference No": "AA000000000001",
+                  "Notice/Order Date": "17 Nov 2025",
+                  "Notice/Order Due Date": "15 Dec 2025"},
+        "actions": [],
+    }])
+    assert rows[0]["issued_on"] == "17 Nov 2025"
+    assert rows[0]["due_date"] == "15 Dec 2025"
+
+
+def test_reply_due_date_header_maps_to_due():
+    rows = normalise_rows([{
+        "cells": {"Notice/Order Type": "ASMT-10", "Reference No": "AA000000000002",
+                  "Notice/Order Date": "01-Jan-2026",
+                  "Notice/Order Reply Due Date": "20-Jan-2026"},
+        "actions": [],
+    }])
+    assert rows[0]["due_date"] == "20-Jan-2026"
+    assert rows[0]["issued_on"] == "01-Jan-2026"
+
+
+def test_notice_and_order_date_collide_on_issued():
+    # Notice row without a document kind: the more specific "Notice Date"
+    # beats the generic "Order Date" alias (both map to issued_on), so the
+    # column order in the DOM cannot change the answer.
+    notice = normalise_rows([{
+        "cells": {"Notice/Order Type": "DRC-01", "Reference No": "AA1",
+                  "Notice Date": "05-Jan-2025", "Order Date": "06-Jan-2025"},
+        "actions": [],
+    }])[0]
+    assert notice["issued_on"] == "05-Jan-2025"
+    assert notice["due_date"] == ""
+    assert normalise_rows([{
+        "cells": {"Notice/Order Type": "DRC-01", "Reference No": "AA1",
+                  "Order Date": "06-Jan-2025", "Notice Date": "05-Jan-2025"},
+        "actions": [],
+    }])[0]["issued_on"] == "05-Jan-2025"
+    # Order row: its Order Date wins.
+    order = normalise_rows([{
+        "cells": {"Notice/Order Type": "Order", "Reference No": "AA2",
+                  "Notice Date": "05-Jan-2025", "Order Date": "06-Jan-2025"},
+        "actions": [],
+    }])[0]
+    assert order["is_order"] is True
+    assert order["issued_on"] == "06-Jan-2025"
+    # The combined header wins when the portal shows one.
+    combined = _pick({"Notice Date": "05-Jan-2025", "Order Date": "06-Jan-2025",
+                      "Notice/Order Date": "07-Jan-2025"}, "issued_on",
+                     prefer=("order date",))
+    assert combined == "07-Jan-2025"
+
+
+def test_case_id_header_is_not_reference():
+    rows = normalise_rows([{
+        "cells": {"Notice/Order Type": "Appeal", "Reference No": "REF-1",
+                  "Case ID": "9001234", "Notice/Order Date": "01-Jan-2026"},
+        "actions": [],
+    }])
+    assert rows[0]["ref_id"] == "REF-1"
+    assert rows[0]["case_id"] == "9001234"
+    # A "Case ID" cell that only repeats the reference is not an id.
+    same = normalise_rows([{
+        "cells": {"Notice/Order Type": "Appeal", "Reference No": "REF-1",
+                  "Case ID": "ref-1", "Notice/Order Date": "01-Jan-2026"},
+        "actions": [],
+    }])
+    assert same[0]["case_id"] == ""
+    assert same[0]["ref_id"] == "REF-1"
+
+
+def test_application_def_id_header_maps():
+    rows = normalise_rows([{
+        "cells": {"Notice/Order Type": "DRC-01B", "Reference No": "REF-2",
+                  "Application Def ID": "36856209",
+                  "Notice/Order Date": "01-Jan-2026"},
+        "actions": [],
+    }])
+    assert rows[0]["app_def_id"] == "36856209"
+    assert rows[0]["case_id"] == ""
+
+
+def test_merge_meta_keeps_real_case_id_and_app_def_id():
+    rows = merge_api_rows(
+        normalise_rows([_row(notice_type="Notice", ref_id="AA1",
+                             issued_on="01-Jan-2026")]),
+        [{"noticeOrderId": "AA1", "type": "Notice", "descr": "x",
+          "appDefId": 36856209, "addtnlDocs": []}],
+        [{"refId": "CASE1", "taskDesc": "Appeal filed", "caseTypeName": "First Appeal",
+          "assignmentDt": "01-Jan-2026", "caseId": 123, "arn": "ARN1"}],
+    )
+    meta = merge_meta({}, rows, {}, "2026-01-02 00:00:00")
+    by_ref = {entry["ref_id"]: entry for entry in meta["notices"]}
+    assert by_ref["CASE1"]["case_id"] == "123"
+    assert by_ref["CASE1"]["app_def_id"] == ""
+    assert by_ref["AA1"]["app_def_id"] == "36856209"
+    assert by_ref["AA1"]["case_id"] == ""
+
+
+def test_merge_meta_never_copies_ref_into_case_id():
+    rows = normalise_rows([_row(notice_type="DRC-01", ref_id="AA9",
+                                issued_on="01-Jan-2026")])
+    meta = merge_meta({}, rows, {}, "2026-01-02 00:00:00")
+    entry = meta["notices"][0]
+    assert entry["case_id"] == ""
+    assert entry["ref_id"] == "AA9"
+
+
+def test_merge_meta_schema_bumped():
+    rows = normalise_rows([_row(notice_type="DRC-01", ref_id="AA1",
+                                issued_on="01-Jan-2026")])
+    meta = merge_meta({}, rows, {}, "2026-01-02 00:00:00")
+    assert meta["schema"] == 2
+
+
+def test_distinct_id_ignores_case_space_and_leading_zeros():
+    assert distinct_id("AAA", "aaa") == ""
+    assert distinct_id(" 007 ", "7") == ""
+    assert distinct_id("123", "456") == "123"
+    assert distinct_id("", "x") == ""
+
+
+def test_parse_date_space_month_and_datetime():
+    assert _parse_date("17 Nov 2025") == date(2025, 11, 17)
+    assert _parse_date("17 November 2025") == date(2025, 11, 17)
+    assert _parse_date("2025-11-17 10:00:00") == date(2025, 11, 17)
+    assert _parse_date("17-Nov-2025 00:00:00") == date(2025, 11, 17)
+    assert _parse_date("17-Nov-25") == date(2025, 11, 17)
+    assert _parse_date("17-Nov-99") == date(1999, 11, 17)
+    assert _parse_date("15/12/2025") == date(2025, 12, 15)
+    for sentinel in ("As Applicable*", "NA", "n/a", "-", "", None):
+        assert _parse_date(sentinel) is None, sentinel
+
+
+def test_space_date_drives_overdue_status():
+    with tempfile.TemporaryDirectory() as tmp:
+        _write_meta(tmp, "GSTLOGIN01-Sample Client", [
+            {"index": 1, "notice_type": "DRC-01", "ref_id": "A",
+             "issued_on": "17 Nov 2025", "due_date": "17 Nov 2025",
+             "status": "Pending", "responded": False, "is_order": False,
+             "files": []},
+        ])
+        cases = build_cases(tmp, [], today=date(2025, 12, 1))
+        assert cases[0].status == "Overdue"
+
+
+def test_display_dates_normalised():
+    with tempfile.TemporaryDirectory() as tmp:
+        _write_meta(tmp, "GSTLOGIN01-Sample Client", [
+            {"index": 1, "notice_type": "Appeal", "ref_id": "C1",
+             "issued_on": "17 Nov 2025", "due_date": "As Applicable*",
+             "status": "Pending", "responded": False, "is_order": False,
+             "files": [], "source": "case", "case_id": "9001"},
+        ])
+        case = build_cases(tmp, [], today=date(2025, 12, 1))[0]
+        assert case.display_issued == "17-Nov-2025"
+        assert case.display_due == ""
+        assert case.due == "As Applicable*"
+        assert case.due_raw == "As Applicable*"
+        assert case.issued_raw == "17 Nov 2025"
+        assert case.display_case_id == "9001"
+        assert case.reference == "C1"
+        assert case.secondary_id_label == "Application Def ID"
+        assert case.case_source == "case"
+
+
+def test_filter_cases_searches_ids_and_display_dates():
+    with tempfile.TemporaryDirectory() as tmp:
+        _write_meta(tmp, "GSTLOGIN01-Sample Client", [
+            {"index": 1, "notice_type": "Appeal", "ref_id": "C1",
+             "issued_on": "17 Nov 2025", "due_date": "As Applicable*",
+             "status": "Pending", "responded": False, "is_order": False,
+             "files": [], "source": "case", "case_id": "9001",
+             "app_def_id": "36856209"},
+        ])
+        cases = build_cases(tmp, [], today=date(2025, 12, 1))
+        assert len(filter_cases(cases, "36856209", "")) == 1
+        assert len(filter_cases(cases, "9001", "")) == 1
+        assert len(filter_cases(cases, "17-Nov-2025", "")) == 1
+
+
+def _legacy_entry(**overrides):
+    entry = {"index": 1, "notice_type": "DRC-01", "ref_id": "REF1",
+             "issued_on": "01-Jan-2026", "due_date": "01-Feb-2026",
+             "status": "Pending", "responded": False, "is_order": False,
+             "files": []}
+    entry.update(overrides)
+    return entry
+
+
+def test_legacy_meta_case_id_equals_ref_is_hidden():
+    with tempfile.TemporaryDirectory() as tmp:
+        # Schema-1 writer stored case_id = ref_id for a plain notice.
+        _write_meta(tmp, "GSTLOGIN01-Sample Client", [
+            _legacy_entry(case_id="REF1", app_def_id="")])
+        case = build_cases(tmp, [], today=date(2026, 1, 15))[0]
+        assert case.case_id == ""
+        assert case.display_case_id == ""
+        assert case.legacy_ref_id is True
+        assert case.ref_id == "REF1"
+
+
+def test_legacy_meta_case_id_equals_app_def_is_moved():
+    with tempfile.TemporaryDirectory() as tmp:
+        _write_meta(tmp, "GSTLOGIN01-Sample Client", [
+            _legacy_entry(case_id="36856209", app_def_id="36856209")])
+        case = build_cases(tmp, [], today=date(2026, 1, 15))[0]
+        assert case.case_id == ""
+        assert case.app_def_id == "36856209"
+        assert case.legacy_ref_id is True
+
+
+def test_legacy_meta_case_row_keeps_real_case_id():
+    with tempfile.TemporaryDirectory() as tmp:
+        _write_meta(tmp, "GSTLOGIN01-Sample Client", [
+            _legacy_entry(case_id="123", source="case", ref_id="CASE1")])
+        case = build_cases(tmp, [], today=date(2026, 1, 15))[0]
+        assert case.case_id == "123"
+        assert case.legacy_ref_id is False
+
+
+def test_schema2_case_id_equal_to_arn_is_preserved():
+    with tempfile.TemporaryDirectory() as tmp:
+        base = os.path.join(tmp, "GSTLOGIN01-Sample Client", "GST-Proceedings")
+        os.makedirs(base, exist_ok=True)
+        import json
+        with open(os.path.join(base, "_meta.json"), "w", encoding="utf-8") as handle:
+            json.dump({"schema": 2, "module": "gst",
+                       "downloaded_at": "2026-02-02 10:00:00",
+                       "notices": [_legacy_entry(case_id="REF1")]}, handle)
+        case = build_cases(tmp, [], today=date(2026, 1, 15))[0]
+        # The schema-2 writer already rejected copies of the reference, so a
+        # stored schema-2 value is kept even when it repeats the ARN.
+        assert case.legacy_ref_id is False
+        assert case.case_source == ""
+    # And app_def_id never doubles as the case id on any schema.
+    with tempfile.TemporaryDirectory() as tmp:
+        base = os.path.join(tmp, "GSTLOGIN01-Sample Client", "GST-Proceedings")
+        os.makedirs(base, exist_ok=True)
+        import json
+        with open(os.path.join(base, "_meta.json"), "w", encoding="utf-8") as handle:
+            json.dump({"schema": 2, "module": "gst",
+                       "downloaded_at": "2026-02-02 10:00:00",
+                       "notices": [_legacy_entry(case_id="36856209",
+                                                 app_def_id="36856209")]},
+                      handle)
+        case = build_cases(tmp, [], today=date(2026, 1, 15))[0]
+        assert case.case_id == ""
+        assert case.app_def_id == "36856209"
+
+
+def test_reference_and_case_id_never_identical():
+    with tempfile.TemporaryDirectory() as tmp:
+        _write_meta(tmp, "GSTLOGIN01-Sample Client", [
+            _legacy_entry(index=1, ref_id="REF1", case_id="REF1"),
+            _legacy_entry(index=2, ref_id="REF2", case_id="REF2", app_def_id="REF2"),
+            _legacy_entry(index=3, ref_id="REF3", case_id="777", source="case"),
+            _legacy_entry(index=4, ref_id="REF4", case_id="",
+                          app_def_id="36856209"),
+        ])
+        cases = build_cases(tmp, [], today=date(2026, 1, 15))
+        assert len(cases) == 4
+        for case in cases:
+            assert not (case.case_id and case.case_id == case.ref_id), case.case_id
 
 
 class _FakeStore:
+    _vault = None
+
     def case_matter_map(self):
         return {}
 
     def case_ignored(self, uid):
         return False
+
+    def case_close_overrides(self):
+        return {}
+
+    def doc_overrides(self):
+        return {}
 
 
 if __name__ == "__main__":
@@ -454,6 +765,8 @@ def test_merge_meta_carries_api_fields():
     assert entry["amount"] == "500"
     assert entry["doc_id"] == "222"
     assert entry["is_order"] is True
+    # A plain order row must not fake a case id from its reference.
+    assert entry["case_id"] == ""
 
 
 def test_amount_value_parsing():

@@ -49,6 +49,23 @@ class LogStore:
         with self._lock:
             return dict(self._load().get(pan.strip().upper(), {}))
 
+    def delete(self, pan: str) -> bool:
+        """Drop every run-history entry for a PAN (B-40 client delete).
+
+        Returns True when something was removed. Safe when the file or the
+        PAN is absent — a delete must never fail because the history is
+        already gone."""
+        pan = (pan or "").strip().upper()
+        if not pan:
+            return False
+        with self._lock:
+            data = self._load()
+            if pan not in data:
+                return False
+            data.pop(pan, None)
+            self._save(data)
+            return True
+
     def _load(self) -> dict:
         try:
             with open(self._path, "r", encoding="utf-8") as f:
