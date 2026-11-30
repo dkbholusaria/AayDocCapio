@@ -24,8 +24,9 @@ from core.litigation.adapters import collect_all
 from ui.litigation.dashboard import LitigationDashboard
 from ui.litigation.calendar_view import LitigationCalendar
 from ui.litigation.matters import LitigationMatters
+from ui.litigation.itat_view import ITATCasesView
 
-_TABS = ("Dashboard", "Calendar", "Matters")
+_TABS = ("Dashboard", "Calendar", "Matters", "ITAT")
 
 
 class LitigationPage(QWidget):
@@ -67,6 +68,7 @@ class LitigationPage(QWidget):
         self._dashboard.set_data(self._cases, self._events)
         self._calendar.set_data(self._cases, self._events)
         self._matters.set_data(self._cases)
+        self._itat.reload()
         # Keep the dashboard's link dialog options in sync with the store.
         self._h.matter_options = lambda: [
             (m.id, m.client_name or m.client_pan, m.title)
@@ -128,10 +130,12 @@ class LitigationPage(QWidget):
         self._calendar = LitigationCalendar(handlers)
         self._calendar.openCaseRequested.connect(self.openCaseRequested)
         self._matters = LitigationMatters(self._store, handlers)
+        self._itat = ITATCasesView(self._store, handlers)
 
         self._stack.addWidget(self._dashboard)
         self._stack.addWidget(self._calendar)
         self._stack.addWidget(self._matters)
+        self._stack.addWidget(self._itat)
         self._switch(0)
 
     @staticmethod
@@ -206,6 +210,7 @@ class LitigationPage(QWidget):
         self._dashboard.repaint_theme(t)
         self._calendar.repaint_theme(t)
         self._matters.repaint_theme(t)
+        self._itat.repaint_theme(t)
 
 
 class _Callbacks:

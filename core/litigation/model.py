@@ -13,12 +13,14 @@ MODULE_IT = "it"
 MODULE_GST = "gst"
 MODULE_TDS = "tds"
 MODULE_MCA = "mca"
+MODULE_ITAT = "itat"
 
 MODULE_LABELS = {
     MODULE_IT: "Income Tax",
     MODULE_GST: "GST",
     MODULE_TDS: "TDS",
     MODULE_MCA: "MCA",
+    MODULE_ITAT: "ITAT",
 }
 
 CASE_TYPES = ("notice", "assessment", "appeal")

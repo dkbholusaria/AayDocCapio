@@ -51,6 +51,7 @@ def _empty() -> dict:
         "hearings": {},
         "matters": [],
         "fee": [],
+        "itat_cases": [],
     }
 
 
@@ -68,6 +69,8 @@ def _normalise(raw) -> dict:
         data["matters"] = [m for m in raw["matters"] if isinstance(m, dict)]
     if isinstance(raw.get("fee"), list):
         data["fee"] = [f for f in raw["fee"] if isinstance(f, dict)]
+    if isinstance(raw.get("itat_cases"), list):
+        data["itat_cases"] = [c for c in raw["itat_cases"] if isinstance(c, dict)]
     return data
 
 
@@ -174,6 +177,43 @@ class LitigationStore:
 
     def all_hearings(self) -> dict:
         return dict(self.get()["hearings"])
+
+    # -- ITAT cases -----------------------------------------------------
+
+    def itat_cases(self) -> list:
+        data = self.get()
+        rows = data.get("itat_cases")
+        return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
+    def save_itat_cases(self, rows: list) -> None:
+        data = self.get()
+        data["itat_cases"] = [r for r in rows if isinstance(r, dict)]
+        self.save(data)
+
+    def add_itat_case(self, case: dict) -> dict:
+        data = self.get()
+        data.setdefault("itat_cases", []).append(case)
+        self.save(data)
+        return case
+
+    def update_itat_case(self, case_id: str, **fields) -> bool:
+        data = self.get()
+        for raw in data.get("itat_cases", []):
+            if raw.get("id") == case_id:
+                raw.update(fields)
+                self.save(data)
+                return True
+        return False
+
+    def delete_itat_case(self, case_id: str) -> bool:
+        data = self.get()
+        rows = data.get("itat_cases", [])
+        new_rows = [r for r in rows if r.get("id") != case_id]
+        if len(new_rows) == len(rows):
+            return False
+        data["itat_cases"] = new_rows
+        self.save(data)
+        return True
 
     # -- matters ---------------------------------------------------------
 
