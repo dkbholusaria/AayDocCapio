@@ -3924,6 +3924,15 @@ class AayDocCapioApp(QMainWindow):
                     page._itat.reload()
                 except Exception as exc:
                     self.log(f"[Error] Opening ITAT case {native_id}: {exc}")
+        elif module == "gstat":
+            self._nav_shell.go("litigation")
+            page = getattr(self, "_litigation_page", None)
+            if page is not None:
+                try:
+                    page._switch(4)
+                    page._gstat.reload()
+                except Exception as exc:
+                    self.log(f"[Error] Opening GSTAT case {native_id}: {exc}")
 
     def _mk_mail_docs_page(self):
         page = QWidget()

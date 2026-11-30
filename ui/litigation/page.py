@@ -1,7 +1,8 @@
 """ui/litigation/page.py — F-26 Litigation hub page shell.
 
-Composes three views over a tab row (Dashboard · Calendar · Matters) and owns
-the shared data pipeline: adapter scan -> store overrides -> views. Every
+Composes five views over a tab row (Dashboard · Calendar · Matters · ITAT ·
+GSTAT) and owns the shared data pipeline: adapter scan -> store overrides ->
+views. Every
 action performed in a sub-view calls back here to persist through the store and
 re-scan, then emits ``dataChanged`` so the host window can refresh the source
 module view (Income Tax e-Proceedings) too.
@@ -25,8 +26,9 @@ from ui.litigation.dashboard import LitigationDashboard
 from ui.litigation.calendar_view import LitigationCalendar
 from ui.litigation.matters import LitigationMatters
 from ui.litigation.itat_view import ITATCasesView
+from ui.litigation.gstat_view import GSTATCasesView
 
-_TABS = ("Dashboard", "Calendar", "Matters", "ITAT")
+_TABS = ("Dashboard", "Calendar", "Matters", "ITAT", "GSTAT")
 
 
 class LitigationPage(QWidget):
@@ -69,6 +71,7 @@ class LitigationPage(QWidget):
         self._calendar.set_data(self._cases, self._events)
         self._matters.set_data(self._cases)
         self._itat.reload()
+        self._gstat.reload()
         # Keep the dashboard's link dialog options in sync with the store.
         self._h.matter_options = lambda: [
             (m.id, m.client_name or m.client_pan, m.title)
@@ -131,11 +134,13 @@ class LitigationPage(QWidget):
         self._calendar.openCaseRequested.connect(self.openCaseRequested)
         self._matters = LitigationMatters(self._store, handlers)
         self._itat = ITATCasesView(self._store, handlers)
+        self._gstat = GSTATCasesView(self._store, handlers)
 
         self._stack.addWidget(self._dashboard)
         self._stack.addWidget(self._calendar)
         self._stack.addWidget(self._matters)
         self._stack.addWidget(self._itat)
+        self._stack.addWidget(self._gstat)
         self._switch(0)
 
     @staticmethod
@@ -211,6 +216,7 @@ class LitigationPage(QWidget):
         self._calendar.repaint_theme(t)
         self._matters.repaint_theme(t)
         self._itat.repaint_theme(t)
+        self._gstat.repaint_theme(t)
 
 
 class _Callbacks:

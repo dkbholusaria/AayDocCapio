@@ -5,7 +5,8 @@ Single source of truth for every mutable litigation action:
 * case closed / ignored overrides,
 * per-document replied / ignored overrides,
 * manual personal-hearing dates,
-* matters and their fee / billing / reimbursement entries.
+* matters and their fee / billing / reimbursement entries,
+* manually-added/fetched ITAT and GSTAT case-status records.
 
 Everything is persisted under one vault settings namespace (``"litigation"``)
 via ``VaultManager.get_setting`` / ``update_setting`` — the same proven,
@@ -22,6 +23,8 @@ Storage shape (schema 1)::
       "hearings": {"<case_uid>": ["DD-Mon-YYYY", ...]},
       "matters": [ {Matter...} ],
       "fee":     [ {FeeEntry...} ],
+      "itat_cases":  [ {manual ITAT case record...} ],
+      "gstat_cases": [ {manual GSTAT case record...} ],
     }
 """
 
@@ -52,6 +55,7 @@ def _empty() -> dict:
         "matters": [],
         "fee": [],
         "itat_cases": [],
+        "gstat_cases": [],
     }
 
 
@@ -71,6 +75,8 @@ def _normalise(raw) -> dict:
         data["fee"] = [f for f in raw["fee"] if isinstance(f, dict)]
     if isinstance(raw.get("itat_cases"), list):
         data["itat_cases"] = [c for c in raw["itat_cases"] if isinstance(c, dict)]
+    if isinstance(raw.get("gstat_cases"), list):
+        data["gstat_cases"] = [c for c in raw["gstat_cases"] if isinstance(c, dict)]
     return data
 
 
@@ -212,6 +218,43 @@ class LitigationStore:
         if len(new_rows) == len(rows):
             return False
         data["itat_cases"] = new_rows
+        self.save(data)
+        return True
+
+    # -- GSTAT cases -----------------------------------------------------
+
+    def gstat_cases(self) -> list:
+        data = self.get()
+        rows = data.get("gstat_cases")
+        return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
+    def save_gstat_cases(self, rows: list) -> None:
+        data = self.get()
+        data["gstat_cases"] = [r for r in rows if isinstance(r, dict)]
+        self.save(data)
+
+    def add_gstat_case(self, case: dict) -> dict:
+        data = self.get()
+        data.setdefault("gstat_cases", []).append(case)
+        self.save(data)
+        return case
+
+    def update_gstat_case(self, case_id: str, **fields) -> bool:
+        data = self.get()
+        for raw in data.get("gstat_cases", []):
+            if raw.get("id") == case_id:
+                raw.update(fields)
+                self.save(data)
+                return True
+        return False
+
+    def delete_gstat_case(self, case_id: str) -> bool:
+        data = self.get()
+        rows = data.get("gstat_cases", [])
+        new_rows = [r for r in rows if r.get("id") != case_id]
+        if len(new_rows) == len(rows):
+            return False
+        data["gstat_cases"] = new_rows
         self.save(data)
         return True
 
