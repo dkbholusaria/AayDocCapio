@@ -6,6 +6,44 @@ All notable changes to AayDocCapio are documented here.
 
 ### New Features
 
+#### Deleting a client now cleans everything up (B-40, #40)
+- **No more leftovers after deleting a client** — their litigation matters and fees, case and document notes, hearing dates, GST and Income Tax proceeding records, download and run history are all removed
+- **The client's document folder is moved, not destroyed** — it goes to a `_Deleted Clients` folder inside your documents folder, so nothing is lost by accident; a permanent erase is a separate, twice-confirmed option
+- **One confirmation window for every delete path** — the row menu, the bulk delete and Client Master all show exactly what will be removed before anything happens
+- **Open screens refresh themselves** after a delete
+
+#### GST dates and Case IDs are now correct (B-40, #40)
+- **The Due Date column is no longer read as the Issued date** — both now come from the right column, and when two date columns appear one is no longer silently dropped
+- **Dates written as "17 Nov 2025" are understood** — they show in the same 17-Nov-2025 style as Income Tax, and case status (open / overdue) is correct as a result
+- **Placeholders such as "As Applicable*" no longer appear as dates**
+- **Reference and Case ID can never both show the same number** — an old Case ID that was really a copy of the Reference is no longer shown, the portal's real case number is kept, and the application ID has its own label
+
+#### GST e-Proceedings and Litigation catch up with Income Tax (B-40, #40)
+- **GST cases now behave like Income Tax cases** — related notices, orders and appeals are grouped into one proceeding, with an open/closed lifecycle you control
+- **Close or reopen a GST case** — your choice is remembered across refreshes and app restarts; a closed case shows a CASE CLOSED badge, a reopened one says so
+- **Four tabs on every GST case** — Overview, Case Timeline, Appeals & Orders and Limitations
+- **Timeline of the case** — every notice, reply, order and appeal in the order they happened, each one openable
+- **Limitation and appeal clocks** — reply due, demand-order limitation, first appeal, Tribunal appeal, each with the rule it comes from and a "computed guidance, not legal advice" note
+- **Thirteen KPI cards, all clickable** — every card filters the list to exactly what it counts, including fresh notices, due within 7 and 15 days, under appeal, closed by order, remanded, overdue limitations and total demand
+- **Rich case detail** — attachment mix, linked cases in the same proceeding, hearing and adjournment dates and the next deadline at a glance
+- **Copy Case ID, open the folder, and export the table to Excel-friendly CSV**
+- **The Litigation hub now shows Issued and Reply-due dates** for every case, a per-case timeline and a log of what was done on it (closed, reopened, replied, linked, hearings)
+- **GST cases open from the hub** — double-click jumps straight to the GST Proceedings screen with that case selected
+- **Income Tax and GST counts side by side** in the hub, plus how many cases are under appeal and how many matters each client has
+
+#### GST e-Proceedings and Litigation catch up with Income Tax (B-40, #40)
+- **GST cases now behave like Income Tax cases** — related notices, orders and appeals are grouped into one proceeding, with an open/closed lifecycle you control
+- **Close or reopen a GST case** — your choice is remembered across refreshes and app restarts; a closed case shows a CASE CLOSED badge, a reopened one says so
+- **Four tabs on every GST case** — Overview, Case Timeline, Appeals & Orders and Limitations
+- **Timeline of the case** — every notice, reply, order and appeal in the order they happened, each one openable
+- **Limitation and appeal clocks** — reply due, demand-order limitation, first appeal, Tribunal appeal, each with the rule it comes from and a "computed guidance, not legal advice" note
+- **Thirteen KPI cards, all clickable** — every card filters the list to exactly what it counts, including fresh notices, due within 7 and 15 days, under appeal, closed by order, remanded, overdue limitations and total demand
+- **Rich case detail** — attachment mix, linked cases in the same proceeding, hearing and adjournment dates and the next deadline at a glance
+- **Copy Case ID, open the folder, and export the table to Excel-friendly CSV**
+- **The Litigation hub now shows Issued and Reply-due dates** for every case, a per-case timeline and a log of what was done on it (closed, reopened, replied, linked, hearings)
+- **GST cases open from the hub** — double-click jumps straight to the GST Proceedings screen with that case selected
+- **Income Tax and GST counts side by side** in the hub, plus how many cases are under appeal and how many matters each client has
+
 #### Virtual hearings in e-Proceedings — VC date, link and recording (F-118, #118)
 - **Virtual-conferencing (VC) hearings are now captured** alongside notices whenever a faceless proceeding offers "Seek Video Conferencing"
 - **Hearing details saved** — VC date & time, status, assessee request date, ITD response date and reason, stored in each proceeding's `_meta.json`

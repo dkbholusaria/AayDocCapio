@@ -50,6 +50,26 @@ _HIDDEN_EVENT_STATES = frozenset({
     EVENT_STATE_SATISFIED,
 })
 
+# Per-case action history (B-40 WS-2). The store keeps at most 200 entries per
+# case so the vault stays small; every entry is {ts, action, label}.
+HISTORY_ACTIONS = ("closed", "reopened", "ignored", "unignored", "replied",
+                   "unreplied", "linked", "unlinked", "hearing_added",
+                   "hearing_removed", "note")
+
+HISTORY_LABELS = {
+    "closed": "Case closed",
+    "reopened": "Case reopened",
+    "ignored": "Case ignored",
+    "unignored": "Case un-ignored",
+    "replied": "Marked replied",
+    "unreplied": "Reply mark removed",
+    "linked": "Linked to matter",
+    "unlinked": "Matter link removed",
+    "hearing_added": "Hearing date added",
+    "hearing_removed": "Hearing date removed",
+    "note": "Note",
+}
+
 FEE_KINDS = ("fee", "billing", "reimbursement")
 FEE_KIND_LABELS = {
     "fee": "Fee",
@@ -85,6 +105,15 @@ class UnifiedCase:
     closed: bool = False
     replied: bool = False
     ignored: bool = False
+    # B-40 WS-2 — every field below is defaulted so existing construction
+    # sites (positional and ``dataclasses.replace``) keep working.
+    issued: str = ""            # display "DD-Mon-YYYY" (raw fallback)
+    due: str = ""               # reply/payment due, display form
+    issued_date: object = None  # datetime.date | None (parsed)
+    due_date: object = None
+    limitation: str = ""        # nearest limitation, display form
+    limitation_date: object = None
+    has_limitation: bool = False  # True when a limit is open / due soon / overdue
 
     @property
     def module_label(self) -> str:
@@ -116,6 +145,15 @@ class UnifiedEvent:
     @property
     def visible(self) -> bool:
         return self.state not in _HIDDEN_EVENT_STATES
+
+
+@dataclass(frozen=True)
+class CaseAction:
+    """One entry of a case's action history (schema-2 litigation store)."""
+
+    ts: str          # "DD-Mon-YYYY HH:MM" — local time, plain display
+    action: str      # one of HISTORY_ACTIONS
+    label: str = ""  # free text (matter title, note body, hearing date)
 
 
 @dataclass
@@ -153,6 +191,30 @@ def case_uid(module: str, native_id: str) -> str:
 def event_uid(case_uid_value: str, kind: str, native_key: str) -> str:
     """Stable uid for an event (so ignore state survives rescans)."""
     return f"{case_uid_value}|{kind}|{native_key}"
+
+
+def history_label(action: str) -> str:
+    """Plain-English label for a stored history action."""
+    return HISTORY_LABELS.get(action, (action or "").replace("_", " ").title())
+
+
+def format_action(entry: dict) -> str:
+    """Render one stored history dict as ``"05-Nov-2026 · Case closed"``.
+
+    Only the day is shown — the side pane is narrow and the exact clock time
+    adds nothing a CA needs at a glance. ``label`` is appended after an em dash
+    when it adds information the generic action label does not carry (a note
+    body, a matter title).
+    """
+    if not isinstance(entry, dict):
+        return ""
+    text = history_label(entry.get("action", ""))
+    stamp = (entry.get("ts") or "").strip().split(" ")[0]
+    label = (entry.get("label") or "").strip()
+    body = text
+    if label and label.lower() != text.lower():
+        body = f"{text} \u2014 {label}"
+    return f"{stamp} \u00b7 {body}" if stamp else body
 
 
 def matter_totals(fees) -> dict:

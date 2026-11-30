@@ -34,6 +34,17 @@ from PyQt6.QtWidgets import (
 from ui._theme import _t
 from ui.eproc_doc_modal import EprocDocModal
 from ui.eproc_timeline import EprocTimeline
+from ui.eproc_ui_kit import (          # re-exported: shared with the GST workspace
+    _clear_layout,
+    _countdown,
+    _limitation_tint,
+    _muted,
+    _panel,
+    _pill,
+    _scroll_panel,
+    _status_tint,
+    _urgency_color,
+)
 from ui.eproceedings_model import (
     _parse_date,
     build_cases,
@@ -166,124 +177,6 @@ def _avatar(name: str, pan: str, size: int = 34) -> QLabel:
         f"border:none; border-radius:{size // 2}px;"
         f"font-size:{max(10, size // 3)}px; font-weight:bold;")
     return label
-
-
-def _pill(text: str, bg: str, fg: str, size: int = 9) -> QLabel:
-    label = QLabel(text)
-    label.setStyleSheet(
-        f"background:{bg}; color:{fg}; border:none; border-radius:8px;"
-        f"padding:2px 7px; font-size:{size}px; font-weight:600;")
-    # The badge is sized by its own text — without an explicit size policy Qt
-    # lets the parent layout squash it, which clipped the "3d ov" countdown at
-    # the card's right edge. Fixed horizontal policy keeps the full text.
-    label.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-    label.setMinimumWidth(label.fontMetrics().horizontalAdvance(text) + 16)
-    return label
-
-
-def _status_tint(status: str):
-    t = _t()
-    key = (status or "").strip().lower()
-    if key in ("replied", "closed", "satisfied"):
-        return t.success_bg, t.success
-    if key in ("overdue", "limitation expired"):
-        return t.error_bg, t.error
-    if key in ("under appeal", "remanded"):
-        return t.accent_light, t.accent
-    if key in ("open", "appeal window", "2nd appeal window", "pending",
-               "window open", "due soon"):
-        return t.warning_bg, t.warning
-    return t.bg_table_alt, t.text_muted
-
-
-def _limitation_tint(status: str):
-    t = _t()
-    key = (status or "").strip().lower()
-    if key == "satisfied":
-        return t.success_bg, t.success
-    if key == "overdue":
-        return t.error_bg, t.error
-    if key == "due soon":
-        return t.warning_bg, t.warning
-    return t.bg_table_alt, t.text_muted
-
-
-def _urgency_color(urgency: str) -> str:
-    t = _t()
-    key = (urgency or "").strip().lower()
-    if key == "high":
-        return t.error
-    if key == "medium":
-        return t.warning
-    return t.text_muted
-
-
-def _countdown(days) -> tuple[str, str, str]:
-    t = _t()
-    if days is None:
-        return "", t.bg_table_alt, t.text_muted
-    if days < 0:
-        return f"{abs(days)}d ov", t.error_bg, t.error
-    if days <= 7:
-        return f"{days}d", t.error_bg, t.error
-    if days <= 30:
-        return f"{days}d", t.warning_bg, t.warning
-    return f"{days}d", t.bg_table_alt, t.text_muted
-
-
-def _clear_layout(layout) -> None:
-    while layout.count():
-        item = layout.takeAt(0)
-        widget = item.widget()
-        if widget is not None:
-            widget.setParent(None)
-            widget.deleteLater()
-            continue
-        child = item.layout()
-        if child is not None:
-            _clear_layout(child)
-            child.deleteLater()
-
-
-def _panel(object_name: str = "EprocPanel") -> tuple[QFrame, QVBoxLayout]:
-    t = _t()
-    frame = QFrame()
-    frame.setObjectName(object_name)
-    frame.setStyleSheet(
-        f"QFrame#{object_name} {{ background:{t.bg_panel};"
-        f"border:1px solid {t.border}; border-radius:10px; }}")
-    layout = QVBoxLayout(frame)
-    layout.setContentsMargins(12, 11, 12, 11)
-    layout.setSpacing(6)
-    return frame, layout
-
-
-def _muted(text: str, size: int = 10) -> QLabel:
-    label = QLabel(text)
-    label.setWordWrap(True)
-    label.setStyleSheet(
-        f"background:transparent; border:none; color:{_t().text_muted};"
-        f"font-size:{size}px;")
-    return label
-
-
-def _scroll_panel() -> tuple[QScrollArea, QVBoxLayout]:
-    t = _t()
-    area = QScrollArea()
-    area.setWidgetResizable(True)
-    area.setFrameShape(QFrame.Shape.NoFrame)
-    area.setHorizontalScrollBarPolicy(
-        Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-    area.setStyleSheet(
-        f"QScrollArea {{ background:{t.bg_window}; border:none; }}")
-    content = QWidget()
-    content.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-    content.setStyleSheet(f"background:{t.bg_window};")
-    layout = QVBoxLayout(content)
-    layout.setContentsMargins(0, 0, 2, 0)
-    layout.setSpacing(8)
-    area.setWidget(content)
-    return area, layout
 
 
 def _link(target: str, text: str) -> str:

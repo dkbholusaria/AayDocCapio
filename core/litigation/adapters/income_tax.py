@@ -117,6 +117,49 @@ def _vc_hearing_date(vc_datetime: str):
 
 
 
+def _case_issued_due(case):
+    """(issued display, due display, issued date, due date) for the hub.
+
+    The earliest notice date is the case's issue date; the nearest un-replied
+    deadline is its "reply due". Read defensively so an older model shape
+    still yields empty values instead of raising.
+    """
+    model = _model()
+    issued_dates = []
+    due_dates = []
+    for doc in getattr(case, "docs", []) or []:
+        parsed = model._parse_date(getattr(doc, "issued", "")
+                                   or getattr(doc, "served", ""))
+        if parsed is not None:
+            issued_dates.append(parsed)
+        if getattr(doc, "kind", "") in ("notice", "penalty") and \
+                getattr(doc, "status", "") not in ("Replied", "Closed",
+                                                   "Satisfied"):
+            deadline = model._parse_date(getattr(doc, "reply_deadline", ""))
+            if deadline is not None:
+                due_dates.append(deadline)
+    issued = min(issued_dates) if issued_dates else None
+    due = min(due_dates) if due_dates else None
+    return (model._fmt_date(issued) if issued else "",
+            model._fmt_date(due) if due else "", issued, due)
+
+
+def _case_limitation(case):
+    """(display, date, has_limitation) for the nearest open limitation row."""
+    model = _model()
+    try:
+        rows = [row for row in model.compute_limitations(case)
+                if row.status != "Satisfied"]
+    except Exception:
+        return "", None, False
+    dated = [(model._parse_date(row.due_date), row) for row in rows]
+    dated = [(when, row) for when, row in dated if when is not None]
+    if not dated:
+        return "", None, False
+    when, _row = min(dated, key=lambda item: item[0])
+    return model._fmt_date(when), when, True
+
+
 class IncomeTaxAdapter:
     key = MODULE_IT
     label = "Income Tax"
@@ -149,6 +192,9 @@ class IncomeTaxAdapter:
         out = []
         for case in cases:
             uid = case_uid(MODULE_IT, case.id)
+            issued_text, due_text, issued_date, due_date = _case_issued_due(case)
+            limitation_text, limitation_date, has_limitation = \
+                _case_limitation(case)
             out.append(UnifiedCase(
                 uid=uid,
                 module=MODULE_IT,
@@ -164,6 +210,13 @@ class IncomeTaxAdapter:
                 closed=not case.case_open,
                 replied=_case_replied(case),
                 ignored=store.case_ignored(uid),
+                issued=issued_text,
+                due=due_text,
+                issued_date=issued_date,
+                due_date=due_date,
+                limitation=limitation_text,
+                limitation_date=limitation_date,
+                has_limitation=has_limitation,
             ))
         return out
 

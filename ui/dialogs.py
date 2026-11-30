@@ -6274,6 +6274,233 @@ class MailDocsDialog(QDialog):
         self._table.setItem(row, self._COL_FILES, item)
 
 
+# ── Delete Clients Confirmation (B-40 WS-3) ────────────────────────────────
+
+class DeleteClientsConfirmDialog(QDialog):
+    """B-40 — one confirmation for every client-delete path.
+
+    Deleting a client now also clears its litigation matters, fee entries,
+    case/document/hearing updates, GST and e-Proceedings flags, download
+    history and run history, and moves the client's folder in the download
+    folder to ``_Deleted Clients``. This dialog says so in plain English
+    before anything happens, and offers the folders' permanent erase only
+    as an explicit, twice-confirmed opt-in.
+
+    ``rows`` is a list of ``core.client_delete.ClientInventory`` (see
+    ``inventory_client``). ``parent`` may be None. After ``exec()`` returns
+    ``Accepted``, read ``permanent`` (True = erase the folders) and use
+    ``mode`` (``"quarantine"`` / ``"delete"``).
+    """
+
+    MAX_BLOCKS = 8
+
+    def __init__(self, parent, rows, root: str = ""):
+        super().__init__(parent)
+        self.rows = list(rows or [])
+        self.root = root or ""
+        self._show_ids = bool(self.root)
+
+        self.setWindowTitle("Delete Client" if len(self.rows) == 1 else "Delete Clients")
+        self.setMinimumWidth(480)
+        self.resize(560, 460)
+        self.setSizeGripEnabled(True)
+        self.setWindowFlags(
+            Qt.WindowType.Dialog |
+            Qt.WindowType.WindowTitleHint |
+            Qt.WindowType.WindowSystemMenuHint |
+            Qt.WindowType.WindowCloseButtonHint)
+        self._build_ui()
+
+    # -- mode ----------------------------------------------------------
+
+    @property
+    def permanent(self) -> bool:
+        """True when the user opted to erase the folders instead of moving them."""
+        return bool(getattr(self, "_permanent_cb", None) and self._permanent_cb.isChecked())
+
+    @property
+    def mode(self) -> str:
+        return "delete" if self.permanent else "quarantine"
+
+    # -- layout --------------------------------------------------------
+
+    def _build_ui(self):
+        t = _t()
+        self.setStyleSheet(
+            f"QDialog{{background:{t.bg_window};}}"
+            f"QLabel{{color:{t.text_primary};background:transparent;}}"
+            f"QScrollArea{{background:{t.bg_table_alt};border:1px solid {t.border};"
+            f"border-radius:8px;}}"
+            f"QScrollArea > QWidget > QWidget{{background:{t.bg_table_alt};}}"
+            f"QCheckBox{{color:{t.text_primary};background:transparent;"
+            f"font-size:12px;spacing:9px;}}"
+            f"QCheckBox::indicator{{width:16px;height:16px;border:1.5px solid {t.border};"
+            f"border-radius:4px;background:{t.bg_checkbox};}}"
+            f"QCheckBox::indicator:hover{{border-color:{t.border_focus};}}"
+            f"QCheckBox::indicator:checked{{background:{t.error};border-color:{t.error};"
+            f"image:url(resources/check_white.png);}}"
+        )
+        main = QVBoxLayout(self)
+        main.setContentsMargins(24, 20, 24, 16)
+        main.setSpacing(10)
+
+        count = len(self.rows)
+        title = (f"Delete {count} clients?"
+                 if count > 1 else "Delete this client?")
+        title_lbl = QLabel(title)
+        title_lbl.setStyleSheet(f"font-size:15px;font-weight:700;color:{t.text_primary};")
+        main.addWidget(title_lbl)
+
+        intro = QLabel(
+            "This removes the client from AayDocCapio and clears everything "
+            "the app saved for it — litigation matters and their fee entries, "
+            "case, document and hearing updates, GST and e-Proceedings "
+            "progress, download history and run history. Your other clients "
+            "and shared settings (groups, email templates) are not touched.")
+        intro.setWordWrap(True)
+        intro.setStyleSheet(f"font-size:12px;color:{t.text_muted};")
+        main.addWidget(intro)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setMinimumHeight(160)
+        body = QWidget()
+        body_l = QVBoxLayout(body)
+        body_l.setContentsMargins(12, 10, 12, 10)
+        body_l.setSpacing(8)
+        shown = self.rows[:self.MAX_BLOCKS]
+        for row in shown:
+            body_l.addWidget(self._client_block(row, t))
+        if count > len(shown):
+            more = QLabel(f"and {count - len(shown)} more")
+            more.setStyleSheet(f"font-size:12px;color:{t.text_muted};font-style:italic;")
+            body_l.addWidget(more)
+        body_l.addStretch()
+        scroll.setWidget(body)
+        main.addWidget(scroll, stretch=1)
+
+        if self.root:
+            root_lbl = QLabel(f"Documents folder: {self.root}")
+            root_lbl.setWordWrap(True)
+            root_lbl.setStyleSheet(f"font-size:11px;color:{t.text_muted};")
+            main.addWidget(root_lbl)
+
+        self._permanent_cb = QCheckBox(
+            "Also delete the document folder permanently (cannot be undone)")
+        self._permanent_cb.toggled.connect(self._on_permanent_toggled)
+        main.addWidget(self._permanent_cb)
+
+        self._warning_lbl = QLabel(
+            "The folders and every file in them will be erased. "
+            "This cannot be undone.")
+        self._warning_lbl.setWordWrap(True)
+        self._warning_lbl.setStyleSheet(
+            f"font-size:12px;font-weight:600;color:{t.error};margin-left:24px;")
+        self._warning_lbl.setVisible(False)
+        main.addWidget(self._warning_lbl)
+
+        self._confirm_cb = QCheckBox(
+            "I understand the folders will be erased permanently")
+        self._confirm_cb.toggled.connect(self._sync_buttons)
+        self._confirm_cb.setVisible(False)
+        main.addWidget(self._confirm_cb)
+
+        footer = QHBoxLayout()
+        footer.addStretch()
+        self._cancel_btn = _btn("Cancel", "outline", height=34)
+        self._cancel_btn.clicked.connect(self.reject)
+        footer.addWidget(self._cancel_btn)
+        self._delete_btn = _btn(
+            "Delete Clients" if count > 1 else "Delete Client", "delete", height=34)
+        self._delete_btn.clicked.connect(self.accept)
+        footer.addWidget(self._delete_btn)
+        main.addLayout(footer)
+        self._sync_buttons()
+
+    def _client_block(self, inv, t) -> QWidget:
+        box = QWidget()
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(2)
+        keys = inv.keys
+        tag = keys.pan or keys.gst_username or ""
+        head = f"{keys.name or 'Unnamed client'}" + (f" ({tag})" if tag else "")
+        head_lbl = QLabel(head)
+        head_lbl.setWordWrap(True)
+        head_lbl.setStyleSheet(f"font-size:12px;font-weight:700;color:{t.text_primary};")
+        lay.addWidget(head_lbl)
+
+        def line(text: str, muted: bool = False):
+            lbl = QLabel(text)
+            lbl.setWordWrap(True)
+            lbl.setStyleSheet(
+                f"font-size:11px;margin-left:16px;"
+                f"color:{t.text_muted if muted else t.text_primary};")
+            lay.addWidget(lbl)
+
+        for text in self.summary_lines(inv, with_id=self._show_ids):
+            line(text)
+        if inv.handler_keys:
+            for name in inv.handler_keys:
+                line(f"Folder: {name} — {self.folder_action_text()}")
+        else:
+            line("Folder: none found in the documents folder", muted=True)
+        return box
+
+    def _on_permanent_toggled(self, checked: bool):
+        self._warning_lbl.setVisible(checked)
+        self._confirm_cb.setVisible(checked)
+        if not checked:
+            self._confirm_cb.setChecked(False)
+        self._sync_buttons()
+
+    def _sync_buttons(self):
+        self._delete_btn.setEnabled(
+            (not self.permanent) or self._confirm_cb.isChecked())
+
+    # -- plain-English summary (shared with the result message) --------
+
+    def folder_action_text(self) -> str:
+        return ("will be erased permanently (cannot be undone)"
+                if self.permanent else "will be moved out of the way")
+
+    @staticmethod
+    def summary_lines(inv, with_id: bool = False) -> list:
+        """One plain-English line per kind of data found for a client."""
+        lines = []
+        if inv.matters:
+            count = len(inv.matters)
+            fees = len(inv.fees)
+            fee_part = f" ({fees} fee {'entry' if fees == 1 else 'entries'})" if fees else ""
+            lines.append(f"Matters: {count}{fee_part}")
+        if inv.fees and not inv.matters:
+            lines.append(f"Fee entries: {len(inv.fees)}")
+        if inv.case_overrides:
+            lines.append(f"Case updates: {len(inv.case_overrides)}")
+        if inv.doc_overrides:
+            lines.append(f"Document updates: {len(inv.doc_overrides)}")
+        if inv.hearings:
+            lines.append(f"Hearing dates: {len(inv.hearings)}")
+        if inv.history:
+            lines.append(f"Case history entries: {len(inv.history)}")
+        if inv.itat_cases:
+            lines.append(f"ITAT cases: {len(inv.itat_cases)}")
+        if inv.eproc_case_state:
+            lines.append(f"e-Proceedings closed flags: {len(inv.eproc_case_state)}")
+        if inv.gst_case_state:
+            lines.append(f"GST case state entries: {len(inv.gst_case_state)}")
+        for flag, label in ((inv.download_history, "Download history"),
+                            (inv.return_status, "Return status"),
+                            (inv.audit_flags, "Tax audit flag"),
+                            (inv.autofetch_scope, "Auto-fetch scope"),
+                            (inv.log_history, "Run history")):
+            if flag:
+                lines.append(f"{label}: will be removed")
+        if not lines:
+            lines.append("No saved records were found")
+        return lines
+
+
 # ── Return Status Dialog (F-67) ────────────────────────────────────────────
 
 class ReturnStatusProgressDialog(QDialog):

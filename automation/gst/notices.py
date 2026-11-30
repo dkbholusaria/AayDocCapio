@@ -11,6 +11,13 @@ Live routes and table headers must be confirmed once test credentials are
 available. Navigation therefore tries the direct route first and falls back to
 the menu path, and row extraction is header-mapped (not position-based) so
 column reordering does not break parsing.
+
+``_meta.json`` schema 2 keeps the three portal ids apart: ``ref_id`` is the
+notice / order reference (ARN, demand order id), ``case_id`` is the litigation
+``caseId`` from the case-task feed only and ``app_def_id`` is the ``appDefId``
+from the notices feed only. None of them is derived from another at write
+time; schema-1 files (which stored a reference as the case id) are read by the
+model, which suppresses the fake id.
 """
 from __future__ import annotations
 
@@ -34,30 +41,51 @@ _OPEN_NOTICES_LABELS = (
 )
 _MENU_STEPS = ("Services", "User Services", "View Notices and Orders")
 
-_SCHEMA = 1
+# Schema 2 separates the real litigation ``caseId`` from the notice reference
+# and the ``appDefId``. Schema-1 files written before that fix stored a fake
+# ``case_id`` (reference / app-def fallback); readers detect schema 1 and
+# suppress it (see ``ui.gst_proceedings_model.build_cases``).
+_SCHEMA = 2
 
+# Ordered by specificity: more specific fields first, generic catch-alls last.
+# The matcher below decides the winner (longest word-boundary alias, then this
+# order), but the order is still the documented tie-break, so keep it stable.
 _HEADER_ALIASES = {
+    # --- identifiers (specific) -------------------------------------------
+    "case_id": ("case id", "caseid", "case reference id", "case ref id",
+                "litigation case id"),
+    "app_def_id": ("application def id", "application definition id",
+                   "app def id", "appdefid", "application id",
+                   "application def id appdefid"),
     "gstin": ("gstin", "gstin uin", "gstin/uin", "gstin of taxpayer"),
-    "trade_name": ("trade name", "legal name", "name of taxpayer", "taxpayer name"),
-    "notice_type": ("notice order type", "notice/order type", "notice type",
-                    "order type", "type of notice", "document type", "type"),
     "ref_id": ("reference no", "reference number", "ref no", "ref no.",
                "notice order reference no", "notice/order reference no",
                "notice reference no", "order reference no", "reference id",
                "notice no", "order no", "arn", "notice demand order id",
                "notice/order id", "notice order id", "demand order id",
-               "order id", "case id"),
+               "order id"),
+    # --- dates (due wins over issued) -------------------------------------
+    "due_date": ("due date", "reply due date", "response due date",
+                 "due date for reply", "notice order due date",
+                 "notice/order due date", "notice order reply due date",
+                 "notice/order reply due date", "reply date",
+                 "response date", "date of reply", "last date for reply",
+                 "due dt", "reply due dt", "due on"),
+    "issued_on": ("notice order date", "notice/order date",
+                  "date of issue", "issuance date", "date of issuance",
+                  "issue date", "issued on", "notice date", "order date",
+                  "issue dt", "issued date", "date"),
+    # --- descriptive / other ----------------------------------------------
+    "trade_name": ("trade name", "legal name", "name of taxpayer",
+                   "taxpayer name"),
+    "notice_type": ("notice order type", "notice/order type", "notice type",
+                    "order type", "type of notice", "document type", "type"),
+    "section": ("section", "section/act", "section act"),
+    "status": ("status", "reply status", "notice status", "order status",
+               "action taken", "current status"),
     "description": ("description", "subject", "particulars", "details",
                     "notice description", "notice order description",
                     "notice/order description"),
-    "issued_on": ("notice order date", "notice/order date", "date of issue",
-                  "issuance date", "date of issuance", "issue date",
-                  "issued on", "notice date", "order date", "date"),
-    "due_date": ("due date", "reply due date", "response due date",
-                 "due date for reply"),
-    "status": ("status", "reply status", "notice status", "order status",
-               "action taken", "current status"),
-    "section": ("section", "section/act", "section act"),
 }
 
 _ACTION_RE = re.compile(r"view|download|click here|details|open|reply|pdf", re.I)
@@ -69,24 +97,131 @@ def _norm_header(value: str) -> str:
     return re.sub(r"\s+", " ", text)
 
 
-def _field_for_header(header: str) -> str:
+def _alias_search(key: str, alias: str) -> re.Match | None:
+    """Match ``alias`` in ``key`` on word boundaries so ``"date"`` cannot hit
+    the tail of ``"update"`` and ``"arn"`` cannot hit a longer word.
+
+    Slashes and dots inside an alias ("notice/order date", "ref. no.") are
+    optional separators: ``_norm_header`` turns them into spaces, so the alias
+    is normalised the same way before matching.
+    """
+    return re.search(rf"(?:^|\s){re.escape(_norm_header(alias))}(?:\s|$)", key)
+
+
+def _header_precedence(header: str) -> tuple[int, int]:
+    """Rank a mapped header; lower sorts first, then longer is more specific.
+
+    ``(0, -len(longest contained alias))`` — the more specific wording wins, so
+    "Notice/Order Date" beats "Notice Date" beats "Order Date" beats "Date".
+    """
     key = _norm_header(header)
+    matched = [alias for aliases in _HEADER_ALIASES.values()
+               for alias in aliases if _alias_search(key, alias)]
+    if matched:
+        return (0, -max(len(_norm_header(alias)) for alias in matched))
+    best = 0
+    for aliases in _HEADER_ALIASES.values():
+        for alias in aliases:
+            if _alias_search(key, alias):
+                best = max(best, len(alias))
+    return (1, -best)
+
+
+def _field_for_header(header: str) -> str:
+    """Map one portal column header to a canonical field name ("" if unknown).
+
+    Three passes, in a fixed order, so the result never depends on the DOM
+    column order:
+
+    1. exact alias match;
+    2. the longest word-boundary alias contained in the header (ties go to
+       the earlier, more specific field) — this is what makes
+       "Notice/Order Due Date" pick ``due_date`` over ``issued_on``'s
+       generic ``"date"``;
+    3. defensive overrides: a header with the standalone word "due" is never
+       an issue date, and "case id" is never the reference.
+    """
+    key = _norm_header(header)
+    if not key:
+        return ""
     for field, aliases in _HEADER_ALIASES.items():
         if key in aliases:
             return field
+    winner = ""
+    best = 0
     for field, aliases in _HEADER_ALIASES.items():
-        if any(alias in key for alias in aliases):
-            return field
-    return ""
+        for alias in aliases:
+            if len(alias) > best and _alias_search(key, alias):
+                winner, best = field, len(alias)
+    if not winner:
+        return ""
+    if winner == "issued_on" and re.search(r"(?:^|\s)due(?:\s|$)", key):
+        return "due_date"
+    if winner == "ref_id" and re.search(r"\bcase\s*id\b", key):
+        return "case_id"
+    return winner
 
 
-def _pick(cells: dict, field: str) -> str:
+def _pick(cells: dict, field: str, *, prefer: tuple[str, ...] = ()) -> str:
+    """Return the best value for ``field`` from a ``{header: text}`` row.
+
+    Several headers can land on one field (the board shows both "Notice Date"
+    and "Order Date"), so instead of the first column in DOM order the value
+    comes from the highest-precedence mapped header. ``prefer`` lists header
+    names (e.g. ``("order date",)``) that win over the rest when present,
+    which lets an order row show its Order Date; a header that *contains* a
+    prefer word is used only when no header matches a prefer name exactly.
+    """
+    matches: list[tuple[tuple, str, str]] = []
     for header, value in (cells or {}).items():
-        if _field_for_header(header) == field:
-            text = (value or "").strip()
-            if text:
-                return text
-    return ""
+        if _field_for_header(header) != field:
+            continue
+        text = (value or "").strip()
+        if not text:
+            continue
+        matches.append((_header_precedence(header), _norm_header(header), text))
+    if not matches:
+        return ""
+    matches.sort(key=lambda item: item[0])
+    if prefer:
+        # The preferred header is a portal signal about which date this row
+        # uses, but a longer, more specific alias such as "Notice/Order Date"
+        # still wins when the board shows one.
+        pref_len = max(len(_norm_header(word)) for word in prefer)
+        # A combined column such as "Notice/Order Date" names the preferred
+        # date (for "order date") and is more specific, so it outranks a plain
+        # preferred header; an unrelated longer alias ("Notice Date") does not.
+        combined = [
+            item for item in matches
+            if item[1] not in prefer
+            and any(_alias_search(item[1], word) for word in prefer)
+            and -item[0][1] > pref_len
+        ]
+        if matches[0][1] in prefer or not combined:
+            for rank, key, text in matches:
+                if key in prefer:
+                    return text
+    return matches[0][2]
+
+
+def distinct_id(value: str, *others: str) -> str:
+    """Return ``value`` unless it equals one of ``others``.
+
+    Portal columns sometimes repeat the same string (a "Case ID" cell that
+    holds the notice's Reference No, an ``appDefId`` equal to the ARN). The
+    comparison is case-, whitespace- and leading-zero-insensitive because the
+    queue keeps numeric ids as ints and the API as strings.
+    """
+    text = (value or "").strip()
+
+    def _key(raw: str) -> str:
+        raw = (raw or "").strip().casefold()
+        return raw.lstrip("0") if raw.isdigit() else raw
+
+    if not text:
+        return ""
+    key = _key(text)
+    return "" if any(key and key == _key(other) for other in others) else text
 
 
 def _clean(value: str) -> str:
@@ -130,22 +265,30 @@ def normalise_rows(raw_rows: list[dict]) -> list[dict]:
         actions = raw.get("actions") or []
         description = _clean(_pick(cells, "description"))
         status = _clean(_pick(cells, "status"))
-        notices.append({
+        is_order = _is_order(notice_type, description)
+        notice = {
             "notice_type": notice_type,
             "ref_id": ref_id,
             "gstin": _clean(_pick(cells, "gstin")),
             "trade_name": _clean(_pick(cells, "trade_name")),
             "section": _clean(_pick(cells, "section")),
             "description": description,
-            "issued_on": _clean(_pick(cells, "issued_on")),
+            "issued_on": _clean(_pick(
+                cells, "issued_on", prefer=("order date",) if is_order else ())),
             "due_date": _clean(_pick(cells, "due_date")),
             "status": status,
             "responded": _responded(status, actions),
-            "is_order": _is_order(notice_type, description),
+            "is_order": is_order,
             "actions": actions,
             "table_index": raw.get("table_index", 0),
             "row_index": raw.get("row_index", 0),
-        })
+        }
+        # A DOM row may carry its own Case ID / Application Def ID columns; a
+        # value that merely repeats the reference for this row is not an id.
+        notice["case_id"] = distinct_id(_clean(_pick(cells, "case_id")), ref_id)
+        notice["app_def_id"] = distinct_id(
+            _clean(_pick(cells, "app_def_id")), ref_id, notice["case_id"])
+        notices.append(notice)
     for position, notice in enumerate(notices, start=1):
         notice["index"] = position
         if not notice["is_order"] and notice["responded"]:
@@ -258,6 +401,10 @@ def merge_api_rows(rows: list[dict], api_rows: list[dict],
             continue
         base = _dom_for(candidate)
         base.update({k: v for k, v in candidate.items() if v or k not in base})
+        # A DOM row matched by reference must not hand its own reference-shaped
+        # Case ID column to a case task that carries a real caseId.
+        base["case_id"] = distinct_id((base.get("case_id") or "").strip(),
+                                      (base.get("ref_id") or "").strip())
         base.setdefault("actions", [])
         sig = _row_signature(base)
         if sig in seen:
@@ -336,6 +483,10 @@ def merge_meta(old_meta: dict, rows: list[dict], files_by_key: dict,
     ``files_by_key`` maps ``notice_key`` -> ``{"files", "reply_files",
     "order_files"}``. Already-synced rows keep their old file paths; rows no
     longer shown by the portal are preserved and renumbered.
+
+    Every entry is written with schema-2 id semantics: ``case_id`` is the
+    litigation ``caseId`` only (empty for plain notices, never the reference)
+    and ``app_def_id`` is the ``appDefId`` only (never the case id).
     """
     old_by_key = _entries_by_key(old_meta)
     entries: list[dict] = []
@@ -349,6 +500,10 @@ def merge_meta(old_meta: dict, rows: list[dict], files_by_key: dict,
         replies = list(fresh.get("reply_files") or (old or {}).get("reply_files") or [])
         orders = list(fresh.get("order_files") or (old or {}).get("order_files") or [])
         details = list(fresh.get("details") or (old or {}).get("details") or [])
+        case_id = distinct_id((row.get("case_id") or "").strip(),
+                              (row.get("ref_id") or "").strip())
+        app_def_id = distinct_id((row.get("app_def_id") or "").strip(),
+                                 (row.get("ref_id") or "").strip(), case_id)
         entries.append({
             "index": position,
             "notice_type": row.get("notice_type", ""),
@@ -365,9 +520,12 @@ def merge_meta(old_meta: dict, rows: list[dict], files_by_key: dict,
             "is_order": bool(row.get("is_order", False)),
             "amount": row.get("amount", ""),
             "doc_id": row.get("doc_id", ""),
-            "app_def_id": row.get("app_def_id", ""),
-            "case_id": (row.get("case_id") or row.get("app_def_id", "")
-                        or row.get("ref_id", "")),
+            # Schema 2: the real litigation caseId and appDefId only. ``case_id``
+            # never falls back to the reference (schema 1 did, which made every
+            # notice look like a litigation case), and a portal repeat of the
+            # reference is not an id either.
+            "app_def_id": app_def_id,
+            "case_id": case_id,
             "order_id": row.get("doc_id", "") if row.get("is_order") else "",
             "reply_id": row.get("supp_doc_id", "") or "",
             "appln_cd": row.get("appln_cd", ""),

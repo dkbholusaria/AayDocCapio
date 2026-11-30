@@ -1,4 +1,9 @@
-"""ui/litigation/dashboard.py — F-26 cross-module litigation dashboard."""
+"""ui/litigation/dashboard.py — F-26 cross-module litigation dashboard.
+
+B-40 / WS-2: the table now shows Issued and Reply due (Matter and AY moved to
+the side pane), a compact per-module breakdown line sits under the KPI cards,
+and the side pane adds the case timeline and the per-case action history.
+"""
 
 from __future__ import annotations
 
@@ -7,21 +12,30 @@ from datetime import date
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QTableWidget, QTableWidgetItem,
     QHeaderView, QAbstractItemView, QComboBox, QMenu, QFrame, QLabel, QLineEdit,
-    QPushButton, QSizePolicy,
+    QPushButton, QSizePolicy, QScrollArea,
 )
 from PyQt6.QtCore import pyqtSignal, Qt
 from PyQt6.QtGui import QColor
 
 from ui._theme import _t
-from core.litigation.model import MODULE_LABELS
+from core.litigation.model import EVENT_KIND_LABELS, MODULE_LABELS, format_action
 
-_COLS = ("Module", "Client", "Matter", "Type", "AY", "Status", "Urgency", "Case")
+# Matter and AY intentionally stay out of the table (they live in the side
+# pane) so the eight columns fit 1600 px without horizontal scrolling.
+_COLS = ("Module", "Client", "Type", "Issued", "Reply due", "Status",
+         "Urgency", "Case")
 
 _URGENCY_ORDER = {"High": 0, "Medium": 1, "Low": 2, "": 3}
 
+_KIND_COLOR = {
+    "reply_due": "error",
+    "hearing": "warning",
+    "limitation": "accent_mca",
+}
+
 
 class LitigationDashboard(QWidget):
-    """Rich cross-module case table with filters and row actions."""
+    """Rich cross-module case table with filters, side detail and row actions."""
 
     openCaseRequested = pyqtSignal(str, str)   # (module, native_id)
 
@@ -32,6 +46,7 @@ class LitigationDashboard(QWidget):
         self._events = []
         self._rows = []
         self._matter_names = {}
+        self._history = {}
         self._selected_case = None
         self._build()
 
@@ -39,7 +54,7 @@ class LitigationDashboard(QWidget):
         t = _t()
         outer = QVBoxLayout(self)
         outer.setContentsMargins(24, 12, 24, 16)
-        outer.setSpacing(10)
+        outer.setSpacing(8)
 
         self._kpi_row = QHBoxLayout()
         self._kpi_row.setSpacing(10)
@@ -52,6 +67,11 @@ class LitigationDashboard(QWidget):
             self._kpi_labels[key] = num
             self._kpi_row.addWidget(card)
         outer.addLayout(self._kpi_row)
+
+        self._breakdown = QLabel("")
+        self._breakdown.setTextFormat(Qt.TextFormat.RichText)
+        self._breakdown.setStyleSheet("border:none; background:transparent;")
+        outer.addWidget(self._breakdown)
 
         filt = QHBoxLayout()
         filt.setSpacing(8)
@@ -89,13 +109,9 @@ class LitigationDashboard(QWidget):
         self._table.setStyleSheet(self._table_qss(t))
         hdr = self._table.horizontalHeader()
         hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        self._table.setColumnWidth(0, 100)
-        self._table.setColumnWidth(1, 200)
-        self._table.setColumnWidth(2, 160)
-        self._table.setColumnWidth(3, 90)
-        self._table.setColumnWidth(4, 120)
-        self._table.setColumnWidth(5, 110)
-        self._table.setColumnWidth(6, 80)
+        for column, width in ((0, 96), (1, 190), (2, 92), (3, 96), (4, 96),
+                              (5, 100), (6, 76)):
+            self._table.setColumnWidth(column, width)
         hdr.setStretchLastSection(True)
         split.addWidget(self._table, 1)
 
@@ -108,12 +124,26 @@ class LitigationDashboard(QWidget):
     def _mk_side(self, t):
         side = QFrame()
         side.setObjectName("litSide")
-        side.setFixedWidth(300)
+        side.setFixedWidth(320)
         side.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
         side.setStyleSheet(self._side_qss(t))
-        lay = QVBoxLayout(side)
+        shell = QVBoxLayout(side)
+        shell.setContentsMargins(0, 0, 0, 0)
+        shell.setSpacing(0)
+
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        area.setFrameShape(QFrame.Shape.NoFrame)
+        area.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        area.setStyleSheet("QScrollArea { background:transparent; border:none; }")
+        content = QWidget()
+        content.setStyleSheet("background:transparent;")
+        lay = QVBoxLayout(content)
         lay.setContentsMargins(14, 12, 14, 14)
         lay.setSpacing(6)
+        area.setWidget(content)
+        shell.addWidget(area, 1)
 
         head = QHBoxLayout()
         heading = QLabel("Case detail")
@@ -149,11 +179,7 @@ class LitigationDashboard(QWidget):
         self._side_badges.setStyleSheet("border:none; background:transparent;")
         lay.addWidget(self._side_badges)
 
-        line = QFrame()
-        line.setFrameShape(QFrame.Shape.HLine)
-        line.setStyleSheet(f"color:{t.border}; background:{t.border}; border:none;")
-        line.setFixedHeight(1)
-        lay.addWidget(line)
+        lay.addWidget(self._divider(t))
 
         self._side_meta = QLabel("")
         self._side_meta.setWordWrap(True)
@@ -170,14 +196,48 @@ class LitigationDashboard(QWidget):
             " border:none; background:transparent;")
         lay.addWidget(self._side_milestone)
 
+        lay.addWidget(self._divider(t))
+        self._side_timeline = QLabel("")
+        self._side_timeline.setWordWrap(True)
+        self._side_timeline.setTextFormat(Qt.TextFormat.RichText)
+        self._side_timeline.setStyleSheet(
+            "border:none; background:transparent;")
+        lay.addWidget(self._side_timeline)
+        self._side_calendar = QPushButton("Show all in Calendar")
+        self._side_calendar.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._side_calendar.setFlat(True)
+        self._side_calendar.setStyleSheet(self._link_qss(t))
+        self._side_calendar.clicked.connect(self._goto_calendar)
+        lay.addWidget(self._side_calendar)
+
+        lay.addWidget(self._divider(t))
+        self._side_history = QLabel("")
+        self._side_history.setWordWrap(True)
+        self._side_history.setTextFormat(Qt.TextFormat.RichText)
+        self._side_history.setStyleSheet(
+            "border:none; background:transparent;")
+        lay.addWidget(self._side_history)
+
         lay.addStretch(1)
 
         self._side_open = QPushButton("Open case")
         self._side_open.setCursor(Qt.CursorShape.PointingHandCursor)
         self._side_open.setStyleSheet(self._open_btn_qss(t))
         self._side_open.clicked.connect(self._open_selected)
-        lay.addWidget(self._side_open)
+        self._side_open.setParent(side)
+        footer = QHBoxLayout()
+        footer.setContentsMargins(14, 0, 14, 14)
+        shell.addLayout(footer)
+        footer.addWidget(self._side_open)
         return side
+
+    @staticmethod
+    def _divider(t) -> QFrame:
+        line = QFrame()
+        line.setFrameShape(QFrame.Shape.HLine)
+        line.setStyleSheet(f"color:{t.border}; background:{t.border}; border:none;")
+        line.setFixedHeight(1)
+        return line
 
     def _mk_kpi(self, caption, t):
         card = QFrame()
@@ -202,6 +262,10 @@ class LitigationDashboard(QWidget):
 
     def set_matter_names(self, names):
         self._matter_names = dict(names)
+
+    def set_history(self, history):
+        """{case_uid: [ {ts, action, label}, ... ]} newest first."""
+        self._history = dict(history or {})
 
     def set_data(self, cases, events):
         self._cases = cases
@@ -229,6 +293,35 @@ class LitigationDashboard(QWidget):
         }
         for key, num in self._kpi_labels.items():
             num.setText(str(values.get(key, 0)))
+        self._refresh_breakdown()
+
+    def _refresh_breakdown(self):
+        t = _t()
+        counts = {}
+        for case in self._cases:
+            counts[case.module] = counts.get(case.module, 0) + 1
+        under_appeal = sum(1 for c in self._cases if c.case_type == "appeal")
+        matters = len({c.matter_id for c in self._cases if c.matter_id})
+        ignored = sum(1 for c in self._cases if c.ignored)
+        parts = []
+        for key, label in MODULE_LABELS.items():
+            if counts.get(key):
+                parts.append(f'<span style="color:{t.text_primary};'
+                             f'font-weight:bold;">{counts[key]}</span> {label}')
+        parts.append(f'Under appeal '
+                     f'<span style="color:{t.text_primary};font-weight:bold;">'
+                     f'{under_appeal}</span>')
+        parts.append(f'Matters '
+                     f'<span style="color:{t.text_primary};font-weight:bold;">'
+                     f'{matters}</span>')
+        parts.append(f'Ignored '
+                     f'<span style="color:{t.text_primary};font-weight:bold;">'
+                     f'{ignored}</span>')
+        self._breakdown.setText(
+            f'<span style="color:{t.text_muted};font-size:11px;">'
+            + " &#183; ".join(parts) + "</span>")
+        self._breakdown.setToolTip(
+            "Cases per module, appeals, matters and ignored cases")
 
     def _apply_filter(self, *_):
         module = self._module_filter.currentData() or ""
@@ -254,13 +347,12 @@ class LitigationDashboard(QWidget):
         self._table.blockSignals(True)
         self._table.setRowCount(len(cases))
         for row, case in enumerate(cases):
-            matter = self._matter_names.get(case.matter_id, "") if case.matter_id else ""
             values = (
                 case.module_label,
                 case.client_name or case.client_pan,
-                matter or "—",
-                case.case_type.title(),
-                case.assessment_year or "—",
+                case.case_type.title() if case.case_type else "—",
+                case.issued or "—",
+                case.due or "—",
                 case.status,
                 case.urgency or "—",
                 case.title,
@@ -273,8 +365,12 @@ class LitigationDashboard(QWidget):
                               "Low": t.success}
                     item.setForeground(QColor(colmap.get(case.urgency,
                                                          t.text_muted)))
+                if col == 4:
+                    item.setForeground(QColor(self._due_color(case)))
                 if case.closed:
                     item.setForeground(QColor(t.text_muted))
+                if col == 7:
+                    item.setToolTip("Double-click to open this case")
                 self._table.setItem(row, col, item)
         self._table.resizeRowsToContents()
         self._table.clearSelection()
@@ -282,15 +378,29 @@ class LitigationDashboard(QWidget):
         self._selected_case = None
         self._render_detail(None)
 
+    def _due_color(self, case):
+        t = _t()
+        if not case.due:
+            return t.text_muted
+        due = case.due_date
+        if isinstance(due, date):
+            days = (due - date.today()).days
+            if days < 0:
+                return t.error
+            if days <= 7:
+                return t.warning
+        return t.text_primary
+
     # -- side panel -----------------------------------------------------
+
+    def _case_events(self, case):
+        return [e for e in self._events
+                if e.case_uid == case.uid and getattr(e, "visible", True)
+                and isinstance(e.date, date)]
 
     def _next_milestone(self, case):
         today = date.today()
-        candidates = [
-            e for e in self._events
-            if e.case_uid == case.uid and getattr(e, "visible", True)
-            and isinstance(e.date, date)
-        ]
+        candidates = self._case_events(case)
         upcoming = [e for e in candidates if e.date >= today]
         pool = upcoming or candidates
         if not pool:
@@ -313,10 +423,13 @@ class LitigationDashboard(QWidget):
             self._side_module.setText("")
             self._side_title.setText("No case selected")
             self._side_client.setText(
-                "Select a row to see case detail and its next milestone.")
+                "Select a row to see case detail, its timeline and history.")
             self._side_badges.setText("")
             self._side_meta.setText("")
             self._side_milestone.setText("")
+            self._side_timeline.setText("")
+            self._side_history.setText("")
+            self._side_calendar.setVisible(False)
             self._side_open.setEnabled(False)
             return
         self._side_module.setText(case.module_label)
@@ -339,14 +452,23 @@ class LitigationDashboard(QWidget):
         matter = self._matter_names.get(case.matter_id, "") if case.matter_id else ""
         rows = [
             ("Type", case.case_type.title() if case.case_type else "—"),
-            ("AY / Period", case.assessment_year or "—"),
             ("Matter", matter or "—"),
+            ("AY / Period", case.assessment_year or "—"),
+            ("Issued", case.issued or "—"),
+            ("Reply due", case.due or "—"),
         ]
+        if case.limitation:
+            rows.append(("Limitation", case.limitation))
         meta_lines = []
         for label, val in rows:
             meta_lines.append(
                 f'<span style="color:{t.text_muted};">{self._esc(label)}</span>'
                 f"&nbsp;&nbsp;{self._esc(str(val))}")
+        if case.has_limitation:
+            # Reviewer decision C: the guidance note travels with the dates.
+            meta_lines.append(
+                f'<span style="color:{t.text_muted}; font-size:10px;">'
+                f"Computed guidance, not legal advice.</span>")
         self._side_meta.setText("<br>".join(meta_lines))
 
         milestone = self._next_milestone(case)
@@ -359,7 +481,51 @@ class LitigationDashboard(QWidget):
             self._side_milestone.setText(
                 f'<span style="color:{t.text_muted};">Next milestone</span><br>'
                 f'<span style="color:{t.text_muted};">No open deadlines</span>')
+
+        self._render_side_timeline(case)
+        self._render_side_history(case)
         self._side_open.setEnabled(True)
+
+    def _render_side_timeline(self, case):
+        t = _t()
+        events = sorted(self._case_events(case), key=lambda e: e.date)[:6]
+        lines = [f'<b>{self._esc("Timeline")}</b>']
+        if not events:
+            lines.append(f'<span style="color:{t.text_muted};">'
+                         f"No dated milestones recorded.</span>")
+        for ev in events:
+            colour = getattr(t, _KIND_COLOR.get(ev.kind, "text_primary"))
+            kind = EVENT_KIND_LABELS.get(ev.kind, ev.kind)
+            lines.append(
+                f'<span style="color:{t.text_muted};">'
+                f"{ev.date.strftime('%d %b %Y')}</span> "
+                f'<span style="color:{colour}; font-weight:bold;">'
+                f"{self._esc(kind)}</span> "
+                f'<span style="color:{t.text_primary};">'
+                f"{self._esc(self._short(ev.title, 40))}</span>")
+        self._side_timeline.setText(
+            '<br>'.join(f'<span style="font-size:11px;">{line}</span>'
+                        for line in lines))
+        self._side_calendar.setVisible(True)
+
+    def _render_side_history(self, case):
+        t = _t()
+        entries = self._history.get(case.uid, [])[:8]
+        lines = [f'<b>{self._esc("History")}</b>']
+        if not entries:
+            lines.append(f'<span style="color:{t.text_muted};">'
+                         f"No actions recorded yet.</span>")
+        for entry in entries:
+            lines.append(f'<span style="color:{t.text_primary};">'
+                         f"{self._esc(format_action(entry))}</span>")
+        self._side_history.setText(
+            '<br>'.join(f'<span style="font-size:11px;">{line}</span>'
+                        for line in lines))
+
+    @staticmethod
+    def _short(text, limit=40):
+        text = (text or "").strip()
+        return text if len(text) <= limit else text[:limit].rstrip() + "…"
 
     @staticmethod
     def _esc(text):
@@ -374,6 +540,11 @@ class LitigationDashboard(QWidget):
         if self._selected_case is not None:
             self.openCaseRequested.emit(
                 self._selected_case.module, self._selected_case.native_id)
+
+    def _goto_calendar(self):
+        handler = getattr(self._h, "goto_calendar", None)
+        if callable(handler) and self._selected_case is not None:
+            handler(self._selected_case.uid)
 
     # -- interaction ----------------------------------------------------
 
@@ -414,9 +585,12 @@ class LitigationDashboard(QWidget):
         menu.exec(self._table.viewport().mapToGlobal(pos))
 
     def _mark_replied(self, case):
+        # B-40 WS-2: the doc override uid is module-agnostic, so a GST reply
+        # hides exactly like an Income Tax one (event fallback resolves it).
         for ev in self._events:
             if ev.case_uid == case.uid and ev.kind == "reply_due" and ev.visible:
-                self._h.mark_replied(case.uid, f"it:{ev.native_doc_id}")
+                self._h.mark_replied(case.uid,
+                                     f"{case.module}:{ev.native_doc_id}")
         self._h.on_changed()
 
     def _do(self, fn, *args):
@@ -453,6 +627,8 @@ class LitigationDashboard(QWidget):
         self._search.setStyleSheet(self._search_qss(t))
         self._side.setStyleSheet(self._side_qss(t))
         self._side_open.setStyleSheet(self._open_btn_qss(t))
+        self._side_calendar.setStyleSheet(self._link_qss(t))
+        self._refresh_breakdown()
         self._render_detail(self._selected_case)
 
     @staticmethod
@@ -491,6 +667,15 @@ class LitigationDashboard(QWidget):
             "QFrame#litSide {"
             f" background:{t.bg_panel}; border:1px solid {t.border};"
             " border-radius:10px; }"
+        )
+
+    @staticmethod
+    def _link_qss(t):
+        return (
+            "QPushButton { background:transparent; border:none; padding:0;"
+            f" font-size:10px; text-align:left; color:{t.accent}; }}"
+            f"QPushButton:hover {{ color:{t.accent_hover};"
+            " text-decoration:underline; }"
         )
 
     @staticmethod
