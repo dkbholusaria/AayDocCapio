@@ -28,6 +28,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "stop_keeps_remainder": True,
     "fetch_income_tax": True,
     "fetch_gst": True,
+    "fetch_itat": True,
+    "fetch_gstat": True,
     "last_run_finished": "",
     "last_run_summary": {},
     "next_run_at": "",
@@ -158,6 +160,8 @@ def normalise_config(raw: dict | None) -> dict[str, Any]:
     cfg["stop_keeps_remainder"] = _as_bool(source.get("stop_keeps_remainder"), True)
     cfg["fetch_income_tax"] = _as_bool(source.get("fetch_income_tax"), True)
     cfg["fetch_gst"] = _as_bool(source.get("fetch_gst"), True)
+    cfg["fetch_itat"] = _as_bool(source.get("fetch_itat"), True)
+    cfg["fetch_gstat"] = _as_bool(source.get("fetch_gstat"), True)
 
     cfg["last_run_finished"] = str(source.get("last_run_finished", "") or "")
     summary = source.get("last_run_summary", {})
@@ -460,3 +464,114 @@ def format_countdown(seconds: int) -> str:
         hours, minutes = divmod(minutes, 60)
         return f"{hours}:{minutes:02d}:{secs:02d}"
     return f"{minutes}:{secs:02d}"
+
+
+def litigation_fetch_enabled(cfg: dict | None) -> bool:
+    """True when either tribunal next-hearing feed is enabled."""
+    config = normalise_config(cfg)
+    return bool(config["fetch_itat"] or config["fetch_gstat"])
+
+
+def litigation_cases(store, cfg: dict | None) -> list[dict]:
+    """Stored ITAT/GSTAT cases that need a scheduled next-hearing refresh.
+
+    These cases are not client-credential based, so they are queued separately
+    from the Income Tax/GST client queue. Entries are
+    ``{"module", "id", "label", "params"}`` and ``params`` matches the keyword
+    arguments of the corresponding fetcher.
+    """
+    config = normalise_config(cfg)
+    out: list[dict] = []
+    if config["fetch_itat"]:
+        for row in store.itat_cases():
+            if not isinstance(row, dict) or not row.get("id"):
+                continue
+            number = str(row.get("appeal_number_raw") or row.get("appeal_number") or "").strip()
+            year = str(row.get("year") or "").strip()
+            if not number or not year:
+                continue
+            out.append({
+                "module": "itat",
+                "id": str(row["id"]),
+                "label": str(row.get("appeal_number") or number),
+                "params": {
+                    "bench": row.get("bench") or "209",
+                    "appeal_type": row.get("appeal_type") or "ITA",
+                    "appeal_number": number,
+                    "year": year,
+                    "max_attempts": 6,
+                    "pace_ms": 4000,
+                    "wait_ms": 3500,
+                    "wall_limit_s": 300,
+                    "headless": True,
+                },
+            })
+    if config["fetch_gstat"]:
+        for row in store.gstat_cases():
+            if not isinstance(row, dict) or not row.get("id"):
+                continue
+            value = str(row.get("search_value") or "").strip()
+            year = str(row.get("year") or "").strip()
+            if not value or not year:
+                continue
+            out.append({
+                "module": "gstat",
+                "id": str(row["id"]),
+                "label": value,
+                "params": {
+                    "bench": row.get("bench") or "",
+                    "case_type": row.get("case_type") or "1",
+                    "year": year,
+                    "search_type": row.get("search_type") or "1",
+                    "search_value": value,
+                    "max_attempts": 6,
+                    "pace_ms": 3000,
+                    "wall_limit_s": 240,
+                    "headless": True,
+                },
+            })
+    return out
+
+
+def apply_litigation_fetch(store, module: str, case_id: str, result: dict) -> bool:
+    """Persist one fetcher result into the litigation store."""
+    rows = [r for r in (result.get("rows") or []) if isinstance(r, dict)]
+    stamp = datetime.now().strftime("%d-%b-%Y %H:%M")
+    if module == "itat":
+        if rows:
+            row = rows[0]
+            fields = {
+                "appeal_number": row.get("appeal_number") or "",
+                "parties_raw": row.get("parties") or "",
+                "case_status": row.get("case_status") or "",
+                "next_hearing": str(row.get("next_hearing") or "").strip(),
+                "alpha_bench": row.get("bench") or "",
+                "details_url": row.get("details_url") or "",
+                "last_fetched": stamp,
+                "last_fetch_result": {
+                    "reason": result.get("reason", ""),
+                    "row": row,
+                    "dialogs": result.get("dialogs", []),
+                },
+            }
+        else:
+            fields = {"case_status": "No record found", "next_hearing": "",
+                      "last_fetched": stamp}
+        return bool(store.update_itat_case(case_id, **fields))
+    if module == "gstat":
+        if rows:
+            row = rows[0]
+            fields = {
+                "name": str(row.get("name") or row.get("parties") or "").strip(),
+                "court": str(row.get("court") or "").strip(),
+                "case_status": str(row.get("case_status") or row.get("status") or "").strip(),
+                "filing_no": str(row.get("filing_no") or row.get("filing_number") or "").strip(),
+                "next_hearing": str(row.get("next_hearing") or "").strip(),
+                "last_fetched": stamp,
+                "last_fetch_result": {"reason": result.get("reason", ""), "row": row},
+            }
+        else:
+            fields = {"case_status": "No record found", "next_hearing": "",
+                      "last_fetched": stamp}
+        return bool(store.update_gstat_case(case_id, **fields))
+    return False

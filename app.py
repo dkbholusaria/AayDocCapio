@@ -5229,6 +5229,11 @@ class AayDocCapioApp(QMainWindow):
                 parts.append(f"Next run {when.strftime('%d %b %H:%M')}")
             except ValueError:
                 pass
+        tribunal = [name for name, key in (("ITAT", "fetch_itat"),
+                                          ("GSTAT", "fetch_gstat"))
+                    if cfg.get(key, True)]
+        if tribunal:
+            parts.append("Tribunal dates: " + ", ".join(tribunal))
         summary = cfg.get("last_run_summary") or {}
         if summary:
             parts.append(
@@ -6683,33 +6688,45 @@ class AayDocCapioApp(QMainWindow):
             f"{spec['year_type']}_{spec['value'].replace('-', '_')}")
 
     def _eproc_auto_start(self, cfg=None, clients_override=None):
-        from automation.eproc_scheduler import build_queue
+        from automation.eproc_scheduler import build_queue, litigation_cases
         if getattr(self, "_eproc_auto_running", False):
             return
         if self.is_running or self._challan_running or self._tds_challan_running or self._retstatus_running:
             return
         cfg = dict(cfg or self.vault.get_eproc_autofetch_config())
-        if not cfg.get("fetch_income_tax", True) and not cfg.get("fetch_gst", True):
-            self.log("[Auto-Fetch] Both Income Tax and GST fetching are disabled — nothing to do.")
+        from core.litigation.store import LitigationStore
+        tribunal_cases = litigation_cases(LitigationStore(self.vault), cfg)
+        want_clients = bool(cfg.get("fetch_income_tax", True) or cfg.get("fetch_gst", True))
+        if not want_clients and not tribunal_cases:
+            self.log("[Auto-Fetch] No client or tribunal fetch is enabled — nothing to do.")
             self._eproc_auto_schedule_next(cfg)
             return
+
         all_clients = self.vault.get_all_assessees()
         if clients_override is None:
-            clients, cfg = build_queue(all_clients, cfg)
-        else:
+            if want_clients:
+                clients, cfg = build_queue(all_clients, cfg)
+            else:
+                clients, cfg = [], cfg
+                cfg["queue_remaining"] = []
+        elif want_clients:
             blocked = self.vault.get_credential_invalid()
             clients = [c for c in clients_override
                        if str(c.get("pan", "")).upper() not in blocked]
             cfg["queue_remaining"] = []
-        if not clients:
+        else:
+            clients, cfg = [], cfg
+            cfg["queue_remaining"] = []
+        if not clients and not tribunal_cases:
             self.log("[Auto-Fetch] No clients in scope or queue is empty.")
             self._eproc_auto_schedule_next(cfg)
             return
-        spec = self._eproc_auto_year_spec()
-        if spec is None:
+        spec = self._eproc_auto_year_spec() if clients else None
+        if clients and spec is None:
             self.log("[Auto-Fetch] No enabled Assessment/Tax Year is available.")
             self._eproc_auto_schedule_next(cfg)
             return
+        year_specs = [spec] if clients else []
 
         from automation.eproc_scheduler import client_key
         output_dir = self.dir_lbl.text() or self.vault.get_setting("download_root_dir", "")
@@ -6719,12 +6736,15 @@ class AayDocCapioApp(QMainWindow):
         self.vault.save_eproc_autofetch_config(cfg)
 
         self._eproc_auto_cfg = cfg
+        self._eproc_auto_litigation = tribunal_cases
         self._eproc_auto_run_clients = list(clients)
         self._eproc_auto_pending = pending
         self._eproc_auto_tail = tail
         self._eproc_auto_paths = {}
         self._eproc_auto_counts = {"synced": 0, "failed": 0, "skipped": 0,
-                                   "flagged": 0, "timeouts": 0}
+                                   "flagged": 0, "timeouts": 0,
+                                   "itat_fetched": 0, "itat_failed": 0,
+                                   "gstat_fetched": 0, "gstat_failed": 0}
         self._eproc_auto_running = True
         self._eproc_auto_aborted = False
         self._eproc_auto_paused = False
@@ -6734,39 +6754,42 @@ class AayDocCapioApp(QMainWindow):
         self._eproc_auto_stop_keeps = None
         self._eproc_auto_started_at = datetime.datetime.now()
 
-        all_modules = set()
-        for client in clients:
-            if cfg.get("fetch_income_tax", True) and str(client.get("pan", "")).strip():
-                all_modules.add("e_proceedings")
-            if cfg.get("fetch_gst", True) and client.get("gst_username") and client.get("gst_password"):
-                all_modules.add("gst_proceedings")
-        all_modules = all_modules or {"e_proceedings"}
-        self._eproc_auto_dialog = BatchProgressDialog(
-            clients, all_modules, year_specs=[spec],
-            ay="Notices Auto-Fetch",
-            stop_callback=self._eproc_auto_stop,
-            skip_callback=self._eproc_auto_skip_client,
-            tray_callback=self._tray_to_system_manual,
-            output_dir=output_dir, parent=self,
-            pause_callback=self._eproc_auto_pause,
-            resume_pause_callback=self._eproc_auto_resume_pause,
-            restart_callback=self._eproc_auto_restart_run,
-            skip_future_callback=self._eproc_auto_skip_future_clients)
-        self._eproc_auto_dialog.show()
-        self._eproc_auto_dialog.raise_()
+        self._eproc_auto_dialog = None
+        if clients:
+            all_modules = set()
+            for client in clients:
+                if cfg.get("fetch_income_tax", True) and str(client.get("pan", "")).strip():
+                    all_modules.add("e_proceedings")
+                if cfg.get("fetch_gst", True) and client.get("gst_username") and client.get("gst_password"):
+                    all_modules.add("gst_proceedings")
+            all_modules = all_modules or {"e_proceedings"}
+            self._eproc_auto_dialog = BatchProgressDialog(
+                clients, all_modules, year_specs=year_specs,
+                ay="Notices Auto-Fetch",
+                stop_callback=self._eproc_auto_stop,
+                skip_callback=self._eproc_auto_skip_client,
+                tray_callback=self._tray_to_system_manual,
+                output_dir=output_dir, parent=self,
+                pause_callback=self._eproc_auto_pause,
+                resume_pause_callback=self._eproc_auto_resume_pause,
+                restart_callback=self._eproc_auto_restart_run,
+                skip_future_callback=self._eproc_auto_skip_future_clients)
+            self._eproc_auto_dialog.show()
+            self._eproc_auto_dialog.raise_()
 
-        for client in clients:
-            ident = client_key(client)
-            key = (ident, spec["ay_label"])
-            client_dir = self._eproc_auto_client_dir(client, output_dir, spec)
-            client_base = os.path.dirname(client_dir)
-            self._eproc_auto_paths[key] = client_base
-            self._eproc_auto_dialog.set_client_path(ident, spec["ay_label"], client_base)
+            for client in clients:
+                ident = client_key(client)
+                key = (ident, spec["ay_label"])
+                client_dir = self._eproc_auto_client_dir(client, output_dir, spec)
+                client_base = os.path.dirname(client_dir)
+                self._eproc_auto_paths[key] = client_base
+                self._eproc_auto_dialog.set_client_path(ident, spec["ay_label"], client_base)
 
         self.log(f"[Auto-Fetch] Starting — {len(clients)} client(s), "
+                 f"{len(tribunal_cases)} tribunal case(s), "
                  f"run time {cfg['run_time']}, mode {cfg['distribution']}.")
         threading.Thread(target=self._eproc_auto_worker,
-                         args=(clients, [spec], output_dir),
+                         args=(clients, year_specs, output_dir),
                          daemon=True).start()
 
     def _eproc_auto_worker(self, clients, year_specs, output_dir):
@@ -6800,9 +6823,11 @@ class AayDocCapioApp(QMainWindow):
         from automation.eproc_scheduler import client_key, cooldown_for
         context = None
         try:
-            interactive = not self.chk_headless.isChecked()
-            context = await browser_manager.get_context(
-                log_callback=self.log, interactive=interactive)
+            if clients:
+                interactive = not self.chk_headless.isChecked()
+                context = await browser_manager.get_context(
+                    log_callback=self.log, interactive=interactive)
+            await self._eproc_auto_fetch_litigation(self._eproc_auto_cfg)
             for index, target in enumerate(clients):
                 if not self._eproc_auto_running or self._eproc_auto_skip_future:
                     break
@@ -6849,6 +6874,56 @@ class AayDocCapioApp(QMainWindow):
                     await browser_manager.close()
                 except Exception:
                     pass
+
+    async def _eproc_auto_fetch_litigation(self, cfg):
+        """Refresh next-hearing dates for saved ITAT and GSTAT cases."""
+        from automation.gstat_case_status import fetch_gstat_case_status
+        from automation.itat_case_status import fetch_itat_case_status
+        from automation.eproc_scheduler import apply_litigation_fetch, cooldown_for
+        from core.litigation.store import LitigationStore
+
+        cases = list(getattr(self, "_eproc_auto_litigation", None) or [])
+        if not cases:
+            return
+        store = LitigationStore(self.vault)
+        for index, item in enumerate(cases):
+            if not self._eproc_auto_running or self._eproc_auto_skip_future:
+                break
+            if self._eproc_auto_budget_used():
+                self.log("[Auto-Fetch] Run time budget reached — stopping tribunal fetch.")
+                self._eproc_auto_aborted = True
+                break
+            module = item.get("module")
+            case_id = item.get("id")
+            label = item.get("label") or case_id
+            self.log(f"[Auto-Fetch] Fetching {module.upper()} next hearing: {label}")
+            try:
+                if module == "itat":
+                    result = await fetch_itat_case_status(log=self.log, **item["params"])
+                elif module == "gstat":
+                    result = await fetch_gstat_case_status(log=self.log, **item["params"])
+                else:
+                    continue
+            except Exception as exc:
+                result = {"ok": False,
+                          "reason": f"error:{exc.__class__.__name__}:{exc}", "rows": []}
+            key = f"{module}_fetched" if result.get("ok") else f"{module}_failed"
+            self._eproc_auto_counts[key] = self._eproc_auto_counts.get(key, 0) + 1
+            if result.get("ok"):
+                try:
+                    changed = apply_litigation_fetch(store, module, case_id, result)
+                except Exception as exc:
+                    changed = False
+                    self.log(f"[Auto-Fetch] {module.upper()} could not save {label}: {exc}")
+                self.log(f"[Auto-Fetch] {module.upper()} {label}: "
+                         f"{'updated' if changed else 'no change'} "
+                         f"({result.get('reason', '')})")
+            else:
+                self.log(f"[Auto-Fetch] {module.upper()} {label} failed: {result.get('reason')}")
+            if (index < len(cases) - 1 and self._eproc_auto_running
+                    and not self._eproc_auto_skip_future):
+                seconds = cooldown_for(cfg["doc_cooldown_sec"], cfg["jitter_sec"])
+                await self._eproc_auto_wait(seconds, "Next tribunal case in")
 
     async def _eproc_auto_sync_client(self, context, target, year_specs, output_dir, cfg):
         """Fetch every enabled module for one client in a single pass.
@@ -7294,10 +7369,19 @@ class AayDocCapioApp(QMainWindow):
         else:
             cfg["queue_remaining"] = self._eproc_auto_pending + self._eproc_auto_tail
         self._eproc_auto_schedule_next(cfg)
+        page = getattr(self, "_litigation_page", None)
+        if page is not None:
+            try:
+                page.refresh()
+            except Exception as exc:
+                self.log(f"[Error] Litigation refresh after auto-fetch failed: {exc}")
         counts = self._eproc_auto_counts
+        itat = counts.get("itat_fetched", 0)
+        gstat = counts.get("gstat_fetched", 0)
         self.log(f"[Auto-Fetch] Finished — {counts.get('synced', 0)} synced, "
                  f"{counts.get('failed', 0)} failed, {counts.get('flagged', 0)} password issue(s), "
-                 f"{counts.get('skipped', 0)} skipped.")
+                 f"{counts.get('skipped', 0)} skipped, "
+                 f"{itat} ITAT / {gstat} GSTAT date(s) refreshed.")
         if not was_aborted:
             notify_windows(
                 "AayDocCapio — Auto-Fetch Complete",

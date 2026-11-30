@@ -6845,7 +6845,12 @@ class EAutoFetchSettingsDialog(QDialog):
         self.chk_fetch_it.setChecked(self._cfg.get("fetch_income_tax", True))
         self.chk_fetch_gst = QCheckBox("GST Notices & Orders")
         self.chk_fetch_gst.setChecked(self._cfg.get("fetch_gst", True))
-        for _cb in (self.chk_fetch_it, self.chk_fetch_gst):
+        self.chk_fetch_itat = QCheckBox("ITAT next hearing dates")
+        self.chk_fetch_itat.setChecked(self._cfg.get("fetch_itat", True))
+        self.chk_fetch_gstat = QCheckBox("GSTAT next hearing dates")
+        self.chk_fetch_gstat.setChecked(self._cfg.get("fetch_gstat", True))
+        for _cb in (self.chk_fetch_it, self.chk_fetch_gst,
+                    self.chk_fetch_itat, self.chk_fetch_gstat):
             _cb.toggled.connect(self._update_estimate)
             layout.addWidget(_cb)
 
@@ -6947,6 +6952,8 @@ class EAutoFetchSettingsDialog(QDialog):
             "stop_keeps_remainder": self.combo_stop.currentIndex() == 0,
             "fetch_income_tax": self.chk_fetch_it.isChecked(),
             "fetch_gst": self.chk_fetch_gst.isChecked(),
+            "fetch_itat": self.chk_fetch_itat.isChecked(),
+            "fetch_gstat": self.chk_fetch_gstat.isChecked(),
             "last_run_finished": self._cfg.get("last_run_finished", ""),
             "last_run_summary": self._cfg.get("last_run_summary", {}),
             "next_run_at": self._cfg.get("next_run_at", ""),
@@ -6961,7 +6968,11 @@ class EAutoFetchSettingsDialog(QDialog):
         cfg = self._draft_config()
         total = len(in_scope(self.clients, cfg))
         if total == 0:
-            self.lbl_estimate.setText("No clients in this scope.")
+            if cfg.get("fetch_itat") or cfg.get("fetch_gstat"):
+                self.lbl_estimate.setText(
+                    "No clients in this scope — saved ITAT/GSTAT cases will still refresh.")
+            else:
+                self.lbl_estimate.setText("No clients in this scope.")
             return
         nights = estimate_nights(self.clients, cfg)
         cap = cfg["clients_per_day"]
