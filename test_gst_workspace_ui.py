@@ -197,11 +197,12 @@ def test_close_reopen_persists_in_vault_and_store(app):
 
 def test_manual_close_shows_the_override_badge(app):
     _, _, ws = _workspace(app)
-    # :02 is the order row — closed by the portal, so reopening it is an
-    # explicit manual override (reviewer decision A).
+    # B-134: :02 is the DRC-07 order row and stays open (its own appeal
+    # decision is still pending), so closing it manually is the override.
     ws.goto_case("GSTLOGIN01:02")
-    ws._set_case_closed("GSTLOGIN01:02", False)
-    assert "REOPENED BY YOU" in ws.badges_text()
+    assert "CASE OPEN" in ws.badges_text()
+    ws._set_case_closed("GSTLOGIN01:02", True)
+    assert "MANUALLY CLOSED" in ws.badges_text()
 
     ws.goto_case("GSTLOGIN01:01")
     ws._set_case_closed("GSTLOGIN01:01", True)
@@ -221,8 +222,9 @@ def test_badges_for_open_closed_and_remanded(app):
     _, _, ws = _workspace(app)
     ws.goto_case("GSTLOGIN01:01")
     assert "CASE OPEN" in ws.badges_text()
+    # B-134: the order row stays open for the appeal decision.
     ws.goto_case("GSTLOGIN01:02")
-    assert "CASE CLOSED" in ws.badges_text()
+    assert "CASE OPEN" in ws.badges_text()
     ws.goto_case("GSTLOGIN01:03")
     assert "REMANDED" in ws.badges_text()
 

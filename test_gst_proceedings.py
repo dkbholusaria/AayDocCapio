@@ -780,6 +780,9 @@ def test_amount_value_parsing():
     assert amount_value(case("₹ 2,000")) == 2000.0
     assert amount_value(case("NA")) == 0.0
     assert amount_value(case("")) == 0.0
+    # Java scientific notation: a 4.26 crore demand must not read as 4.26.
+    assert amount_value(case("4.2575676E7")) == 42_575_676.0
+    assert amount_value(case("1.5e6")) == 1_500_000.0
 
 
 def test_demand_total_no_double_count_with_summary():

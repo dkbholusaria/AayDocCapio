@@ -11,7 +11,7 @@ import json
 import os
 import re
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 from automation.gst.notices import distinct_id
 
@@ -160,8 +160,8 @@ def _parse_date(value: str):
             seconds = int(text) / (1000 if len(text) >= 12 else 1)
             # Portal timestamps are IST midnight; convert before taking the
             # calendar date so a 00:00 IST record is not shown as yesterday.
-            stamp = datetime.utcfromtimestamp(seconds) + timedelta(
-                hours=5, minutes=30)
+            stamp = datetime.fromtimestamp(
+                seconds, tz=timezone.utc) + timedelta(hours=5, minutes=30)
             return stamp.date()
         except (ValueError, OverflowError, OSError):
             return None
@@ -1163,11 +1163,22 @@ def case_folder(case: GstCase) -> str:
 
 
 def amount_value(case: GstCase) -> float:
-    """Parse the portal's amount text; 0.0 when it is 'NA'/blank/non-numeric."""
+    """Parse the portal's amount text; 0.0 when it is 'NA'/blank/non-numeric.
+
+    The portal sometimes serialises large amounts in Java's scientific
+    notation (``4.2575676E7`` for 4,25,75,676).  A plain digit regex stops at
+    the first decimal point and returns ``4.26``, undercounting by a factor
+    of ten million, so try a full float parse before falling back to the
+    first number in the text.
+    """
     text = (case.amount or "").replace(",", "").replace("₹", "").strip()
     if not text or text.upper() in ("NA", "N/A", "-"):
         return 0.0
-    match = re.search(r"-?\d+(\.\d+)?", text)
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    match = re.search(r"-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?", text)
     return float(match.group(0)) if match else 0.0
 
 
