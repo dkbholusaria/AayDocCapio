@@ -52,6 +52,8 @@ class LitigationPage(QWidget):
         self._syncing = False
         self._ntfy_bridge = None
         self._ntfy_sending = False
+        self._g_syncing = False
+        self._g_bridge = None
 
         self._build_shell()
         self.refresh()
@@ -99,7 +101,8 @@ class LitigationPage(QWidget):
         from core.litigation.caldav_service import status_text
         self._calendar.set_sync_status(status_text(
             self._vault.get_calendar_settings(),
-            self._vault.get_ntfy_settings()))
+            self._vault.get_ntfy_settings(),
+            self._vault.get_google_calendar_settings()))
 
     def _open_calendar_sync(self):
         from ui.calendar_sync_dialog import CalendarSyncDialog
@@ -111,14 +114,25 @@ class LitigationPage(QWidget):
     # -- background auto-sync -------------------------------------------
 
     def _maybe_auto_sync(self):
-        if self._syncing:
-            return
         cfg = self._vault.get_calendar_settings()
-        caldav_ready = bool(cfg.get("calendar_url") and cfg.get("calendar_password"))
-        if not (caldav_ready and cfg.get("calendar_auto_sync")):
-            # No usable automatic CalDAV path: let ntfy carry the reminders.
-            if not caldav_ready:
-                self._send_ntfy_fallback("CalDAV is not connected")
+        gcfg = self._vault.get_google_calendar_settings()
+        caldav_ready = bool(
+            cfg.get("calendar_url") and cfg.get("calendar_password"))
+        google_ready = bool(
+            gcfg.get("google_client_id") and gcfg.get("google_refresh_token"))
+        started = False
+        if caldav_ready and cfg.get("calendar_auto_sync"):
+            self._start_caldav_auto_sync(cfg)
+            started = True
+        if google_ready and gcfg.get("google_auto_sync"):
+            self._start_google_auto_sync(gcfg)
+            started = True
+        if not started and not caldav_ready and not google_ready:
+            # No calendar channel at all: let ntfy carry the reminders.
+            self._send_ntfy_fallback("No calendar is connected")
+
+    def _start_caldav_auto_sync(self, cfg):
+        if self._syncing:
             return
         cases, events, matters = self.calendar_data()
         self._syncing = True
@@ -143,6 +157,65 @@ class LitigationPage(QWidget):
                 pass
 
         threading.Thread(target=work, daemon=True).start()
+
+    def _start_google_auto_sync(self, cfg):
+        if self._g_syncing:
+            return
+        from core.litigation import gcal_auth, gcal_service
+        provider = gcal_auth.GoogleTokenProvider(
+            cfg.get("google_client_id") or "",
+            cfg.get("google_client_secret") or "",
+            cfg.get("google_refresh_token") or "",
+            cfg.get("google_access_token") or "",
+            int(cfg.get("google_token_expires") or 0))
+        sync_cfg = dict(cfg, access_token_provider=provider)
+        cases, events, matters = self.calendar_data()
+        self._g_syncing = True
+        bridge = _SyncBridge(self)
+        self._g_bridge = bridge
+        bridge.done.connect(self._on_google_auto_sync_done)
+        bridge.failed.connect(self._on_google_auto_sync_failed)
+
+        def work():
+            try:
+                result = gcal_service.sync_calendar(
+                    sync_cfg, cases, events, matters)
+                result["_token_state"] = provider.state()
+            except Exception as exc:  # noqa: BLE001 — shown in the footer
+                try:
+                    bridge.failed.emit(str(exc))
+                except RuntimeError:
+                    pass
+                return
+            try:
+                bridge.done.emit(result)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_google_auto_sync_done(self, result):
+        self._g_syncing = False
+        self._g_bridge = None
+        cfg = self._vault.get_google_calendar_settings()
+        cfg["google_event_map"] = result["map"]
+        cfg["google_calendar_id"] = (
+            result.get("calendar_id") or cfg.get("google_calendar_id"))
+        cfg["google_last_sync"] = result["timestamp"]
+        cfg["google_last_status"] = result["status"]
+        state = result.get("_token_state") or {}
+        cfg["google_access_token"] = state.get(
+            "google_access_token", cfg.get("google_access_token", ""))
+        cfg["google_token_expires"] = state.get(
+            "google_token_expires", cfg.get("google_token_expires", 0))
+        self._vault.save_google_calendar_settings(cfg)
+        self.refresh_calendar_status()
+
+    def _on_google_auto_sync_failed(self, message):
+        self._g_syncing = False
+        self._g_bridge = None
+        self._calendar.set_sync_status(f"Google auto-sync failed: {message}")
+        self._send_ntfy_fallback(f"Google sync failed: {message}")
 
     def _on_auto_sync_done(self, result):
         self._syncing = False

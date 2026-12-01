@@ -6,12 +6,13 @@ computer. An optional **ntfy** channel pushes the same deadlines as phone or
 desktop notifications and acts as a fallback when CalDAV is not set up or a
 sync fails.
 
-Two delivery channels:
+Three delivery channels:
 
 | Channel | What it does | Best for |
 |---|---|---|
-| CalDAV calendar | Copies open deadlines into your own calendar | Seeing the whole month, printing, sharing |
-| ntfy reminders | Push notification at 7 / 1 days before and on the day | Alerts without setting up a calendar; fallback when CalDAV fails |
+| CalDAV calendar | Copies open deadlines into your own calendar | iCloud, Fastmail, Nextcloud, Yandex, custom servers |
+| Google Calendar | Copies open deadlines into an app-created secondary Google calendar | Gmail / Google Workspace users |
+| ntfy reminders | Push notification at 7 / 1 days before and on the day | Alerts without setting up a calendar; fallback when a calendar sync fails |
 
 ## What is synced
 
@@ -61,6 +62,16 @@ events that are no longer open.
 Turn on **Sync automatically after a refresh** in the calendar dialog. The app
 then syncs in the background whenever the Litigation hub refreshes. Manual
 **Sync Now** always works, even with automatic sync off.
+
+## Google Calendar
+
+Google does not allow app-password CalDAV, so this channel uses Google OAuth.
+You create a free Desktop app OAuth client in your own Google Cloud project
+and paste its client ID and secret into **Settings → Calendar → Google
+Calendar**. The app requests only `calendar.app.created`, creates a separate
+`AayDocCapio Litigation` calendar, and never reads your personal calendars.
+
+Full walkthrough: `Documentation/google_calendar_setup.md`.
 
 ## ntfy reminders (fallback)
 

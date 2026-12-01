@@ -5288,7 +5288,8 @@ class AayDocCapioApp(QMainWindow):
             return
         from core.litigation.caldav_service import status_text
         text = status_text(self.vault.get_calendar_settings(),
-                           self.vault.get_ntfy_settings())
+                           self.vault.get_ntfy_settings(),
+                           self.vault.get_google_calendar_settings())
         self.lbl_calendar_sync.setText(text)
         self.lbl_calendar_sync.setToolTip(text)
 

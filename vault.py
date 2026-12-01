@@ -1323,6 +1323,74 @@ class VaultManager:
             settings["ntfy_token_enc"] = ""
         self._save_raw(raw_data)
 
+    # --- Google Calendar OAuth (F-45) ---
+
+    _GOOGLE_CALENDAR_DEFAULTS = {
+        "google_sync_enabled": False,
+        "google_client_id": "",
+        "google_client_secret_enc": "",
+        "google_refresh_token_enc": "",
+        "google_access_token_enc": "",
+        "google_token_expires": 0,
+        "google_scope": "",
+        "google_email": "",
+        "google_calendar_id": "",
+        "google_calendar_name": "",
+        "google_hide_details": False,
+        "google_include_pan": False,
+        "google_auto_sync": False,
+        "google_last_sync": "",
+        "google_last_status": "",
+        "google_event_map": {},
+    }
+
+    # Plain-text names accepted on save, mapped to their encrypted key.
+    _GOOGLE_CALENDAR_SECRETS = {
+        "google_client_secret": "google_client_secret_enc",
+        "google_refresh_token": "google_refresh_token_enc",
+        "google_access_token": "google_access_token_enc",
+    }
+
+    def get_google_calendar_settings(self) -> dict:
+        """Return Google Calendar settings with the secrets decrypted."""
+        raw = self._get_raw().get("settings", {})
+        cfg = {}
+        for key, default in self._GOOGLE_CALENDAR_DEFAULTS.items():
+            value = raw.get(key, default)
+            if isinstance(default, dict):
+                value = dict(value or {})
+            elif isinstance(default, bool):
+                value = bool(value)
+            elif isinstance(default, int):
+                try:
+                    value = int(value or 0)
+                except (TypeError, ValueError):
+                    value = 0
+            cfg[key] = value
+        for plain, enc_key in self._GOOGLE_CALENDAR_SECRETS.items():
+            cfg[plain] = self.decrypt_password(cfg.get(enc_key, ""))
+        return cfg
+
+    def save_google_calendar_settings(self, cfg: dict):
+        """Save Google Calendar settings.
+
+        Pass plain-text ``google_client_secret``, ``google_refresh_token``
+        and ``google_access_token``; a blank value clears the stored copy.
+        """
+        raw_data = self._get_raw()
+        settings = raw_data.setdefault("settings", {})
+        for key in self._GOOGLE_CALENDAR_DEFAULTS:
+            if key in self._GOOGLE_CALENDAR_SECRETS.values():
+                continue
+            if key in cfg:
+                settings[key] = cfg[key]
+        for plain, enc_key in self._GOOGLE_CALENDAR_SECRETS.items():
+            if plain in cfg:
+                value = cfg[plain] or ""
+                settings[enc_key] = (
+                    self.encrypt_password(value) if value else "")
+        self._save_raw(raw_data)
+
     _ALL_DOCS = ["26as_pdf", "26as_xlsx", "168_pdf", "168_xlsx", "ais_pdf", "ais_xlsx", "tis_pdf",
                  "itr_form", "itr_receipt", "itr_v", "intimation"]
 

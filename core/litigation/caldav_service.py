@@ -161,26 +161,37 @@ def sync_calendar(cfg: dict, cases, events, matters: dict | None = None) -> dict
     }
 
 
-def status_text(cfg: dict, ntfy_cfg: dict | None = None) -> str:
+def status_text(cfg: dict, ntfy_cfg: dict | None = None,
+                google_cfg: dict | None = None) -> str:
     """Short line for the litigation calendar footer.
 
-    Includes the ntfy fallback state so a user can see at a glance which
-    channel is delivering reminders.
+    Shows every active channel so a user can see at a glance which one is
+    delivering deadlines: CalDAV, Google Calendar and ntfy.
     """
-    ntfy_on = bool((ntfy_cfg or {}).get("ntfy_enabled"))
-    ntfy_topic = (ntfy_cfg or {}).get("ntfy_topic") or ""
-    if not (cfg.get("calendar_url") or "").strip():
-        line = "Calendar sync not connected"
-        return line + (" · ntfy reminders on" if ntfy_on else "")
-    if cfg.get("calendar_last_status"):
-        when = cfg.get("calendar_last_sync") or ""
-        line = (f"Synced {when}: {cfg['calendar_last_status']}"
-                if when else cfg["calendar_last_status"])
-    else:
-        line = f"Connected to {cfg.get('calendar_name') or 'calendar'}"
-    if ntfy_on:
-        line += " · ntfy reminders on" + (f" ({ntfy_topic})" if ntfy_topic else "")
-    return line
+    parts: list[str] = []
+    if (cfg.get("calendar_url") or "").strip():
+        if cfg.get("calendar_last_status"):
+            when = cfg.get("calendar_last_sync") or ""
+            parts.append(f"CalDAV: {cfg['calendar_last_status']}"
+                         + (f" ({when})" if when else ""))
+        else:
+            parts.append(
+                f"CalDAV: {cfg.get('calendar_name') or 'connected'}")
+    google = google_cfg or {}
+    if (google.get("google_refresh_token") or "").strip():
+        if google.get("google_last_status"):
+            when = google.get("google_last_sync") or ""
+            parts.append(f"Google: {google['google_last_status']}"
+                         + (f" ({when})" if when else ""))
+        else:
+            parts.append(
+                f"Google: {google.get('google_email') or 'connected'}")
+    if (ntfy_cfg or {}).get("ntfy_enabled"):
+        topic = (ntfy_cfg or {}).get("ntfy_topic") or ""
+        parts.append("ntfy reminders on" + (f" ({topic})" if topic else ""))
+    if not parts:
+        return "Calendar sync not connected"
+    return " · ".join(parts)
 
 
 __all__ = [
