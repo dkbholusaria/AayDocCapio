@@ -310,6 +310,10 @@ class GstProceedingsWorkspace(QWidget):
         """Row ids currently covered by the table's checkboxes."""
         return set(self._selected_ids)
 
+    def selected_ids(self) -> set[str]:
+        """The bulk selection (alias of :meth:`checked_case_ids`)."""
+        return self.checked_case_ids()
+
     def checked_ids_text(self) -> str:
         """The visible checked row ids, space separated in table order."""
         return " ".join(case.id for case in self._filtered()
@@ -791,8 +795,12 @@ class GstProceedingsWorkspace(QWidget):
         if not targets:
             return
         done = self._apply_cases_action(action, targets)
+        # A finished action must not leave its rows ticked: a ticked row reads
+        # as "still to do", and Reopen would immediately be armed for the
+        # cases just closed.
+        self._selected_ids = set()
         self.refresh()
-        self._toast(summary_text(action, done))
+        self._toast(summary_text(action, done) if done else "Nothing changed")
 
     def _selected_case(self) -> GstCase | None:
         return self._case_by_id.get(self._selected_id)
@@ -1345,10 +1353,14 @@ class GstProceedingsWorkspace(QWidget):
     # Actions
     # ------------------------------------------------------------------
 
-    def _persist_closed(self, closed_by_id: dict) -> None:
-        """Write many close/reopen decisions: one vault write, one store write."""
+    def _persist_closed(self, closed_by_id: dict) -> int:
+        """Write many close/reopen decisions: one vault write, one store write.
+
+        Returns the number of cases the *store* actually changed, so a caller
+        can never report more than was written.
+        """
         if not closed_by_id:
-            return
+            return 0
         state = self._vault.get_setting(_GST_CASE_STATE_KEY, {}) or {}
         state = dict(state) if isinstance(state, dict) else {}
         stamp = date.today().strftime("%d-%b-%Y")
@@ -1364,35 +1376,35 @@ class GstProceedingsWorkspace(QWidget):
         self._vault.update_setting(_GST_CASE_STATE_KEY, state)
         try:
             from core.litigation.store import LitigationStore
-            LitigationStore(self._vault).set_cases_closed(
+            return int(LitigationStore(self._vault).set_cases_closed(
                 {f"gst:{case_id}": bool(closed)
-                 for case_id, closed in closed_by_id.items()})
+                 for case_id, closed in closed_by_id.items()}) or 0)
         except Exception:
-            pass
+            # The vault entry above is the workspace's own truth; if the hub
+            # store is unavailable, still report the rows just written.
+            return len(closed_by_id)
 
-    def _persist_replied(self, case_ids) -> None:
+    def _persist_replied(self, case_ids) -> int:
         """Mark many notices replied in the store the hub already reads."""
         ids = [case_id for case_id in case_ids or [] if case_id]
         if not ids:
-            return
+            return 0
         try:
             from core.litigation.store import LitigationStore
-            LitigationStore(self._vault).set_docs_replied(
-                {f"gst:{case_id}": True for case_id in ids})
+            return int(LitigationStore(self._vault).set_docs_replied(
+                {f"gst:{case_id}": True for case_id in ids}) or 0)
         except Exception:
-            pass
+            return 0
 
     def _apply_cases_action(self, action: str, case_ids) -> int:
-        """Persist one action over many cases; returns how many rows it hit."""
+        """Persist one action over many cases; returns how many changed."""
         ids = [case_id for case_id in case_ids or [] if case_id]
         if not ids:
             return 0
         if action == ACTION_REPLIED:
-            self._persist_replied(ids)
-        else:
-            closed = action == ACTION_CLOSE
-            self._persist_closed({case_id: closed for case_id in ids})
-        return len(ids)
+            return self._persist_replied(ids)
+        closed = action == ACTION_CLOSE
+        return self._persist_closed({case_id: closed for case_id in ids})
 
     def _set_case_closed(self, case_id: str, closed: bool) -> None:
         """Persist a manual close/reopen, then mirror it into the hub store."""

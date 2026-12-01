@@ -512,16 +512,19 @@ def test_bulk_close_writes_both_entries_and_reaches_the_store(app):
     for case_id in first:
         assert store.case_closed(f"gst:{case_id}") is True
 
-    # One refresh at the end: the rows now read closed, and stay checked.
+    # One refresh at the end: the rows now read closed and the selection is
+    # cleared, so the finished action cannot be undone by a stray click.
     assert ws._case_by_id["GSTLOGIN01:01"].case_open is False
-    assert ws.checked_case_ids() == first
-    assert ws._table.item(_row_of(ws, "GSTLOGIN01:01"), CHECK_COLUMN) \
-        .checkState() == Qt.CheckState.Checked
-    assert ws._bulk_buttons[ACTION_CLOSE].isEnabled() is False
+    assert ws.selected_ids() == set()
+    assert ws.checked_rows_text() == "0 0 0"
+    assert not ws._select_all.isChecked()
+    assert ws._bulk_label.isHidden()
+    for action in (ACTION_CLOSE, ACTION_REOPEN, ACTION_REPLIED):
+        assert ws._bulk_buttons[action].isEnabled() is False
+        assert ws._bulk_buttons[action].isHidden()
 
     # One toast for the whole batch, not one per case.
     assert ws._toast_label.text() == "2 cases closed"
-    assert ws._bulk_buttons[ACTION_REOPEN].isEnabled()
 
 
 def test_bulk_buttons_follow_the_selection(app):
@@ -540,11 +543,17 @@ def test_bulk_buttons_follow_the_selection(app):
     assert buttons[ACTION_REPLIED].isEnabled() is True
     assert not buttons[ACTION_CLOSE].isHidden()
 
-    # A closed case offers reopen only.
+    # The action clears the selection, so no action stays armed.
     _tick(ws, _row_of(ws, "GSTLOGIN01:01"), checked=False)
     _tick(ws, _row_of(ws, "GSTLOGIN01:03"))
     ws._bulk_buttons[ACTION_CLOSE].click()
     assert ws._case_by_id["GSTLOGIN01:03"].case_open is False
+    assert ws.selected_ids() == set()
+    assert buttons[ACTION_CLOSE].isEnabled() is False
+    assert buttons[ACTION_REOPEN].isEnabled() is False
+
+    # A closed case offers reopen only once it is ticked again.
+    _tick(ws, _row_of(ws, "GSTLOGIN01:03"))
     assert buttons[ACTION_CLOSE].isEnabled() is False
     assert buttons[ACTION_REOPEN].isEnabled() is True
     assert vault.get_setting("gst_case_state")["GSTLOGIN01:03"]["closed"]
@@ -562,6 +571,42 @@ def test_bulk_mark_replied_marks_each_selected_notice(app):
     # The workspace reads the same override back after its refresh.
     assert ws._case_by_id["GSTLOGIN01:01"].responded is True
     assert ws._toast_label.text() == "1 case marked replied"
+
+
+def test_bulk_action_clears_the_selection_and_the_visible_checks(app):
+    _, _, ws = _workspace(app, _two_chains())
+    for case_id in ("GSTLOGIN01:01", "GSTLOGIN01:02"):
+        _tick(ws, _row_of(ws, case_id))
+    ws._apply_bulk(ACTION_CLOSE)
+
+    assert ws.selected_ids() == set()
+    assert ws.checked_ids_text() == ""
+    assert ws.checked_rows_text() == "0 0 0"
+    for row in range(ws._table.rowCount()):
+        assert ws._table.item(row, CHECK_COLUMN).checkState() \
+            == Qt.CheckState.Unchecked
+    assert ws._select_all.isChecked() is False
+    assert ws.selection_label_text() == "No cases selected"
+
+
+def test_persist_helpers_return_the_changed_count(app):
+    _, vault, ws = _workspace(app)
+    assert ws._persist_closed({"GSTLOGIN01:01": True}) == 1
+    assert ws._persist_closed({"GSTLOGIN01:01": True}) == 0
+    assert ws._persist_replied(["GSTLOGIN01:01"]) == 1
+    assert ws._persist_replied(["GSTLOGIN01:01"]) == 0
+
+
+def test_bulk_toast_uses_the_store_changed_count(app):
+    # The hub store already holds the close, so nothing changes there even
+    # though the workspace still shows the case open and allows the action.
+    _, _, ws = _workspace(
+        app, litigation={"cases": {"gst:GSTLOGIN01:01": {"closed": True}}})
+    assert ws._case_by_id["GSTLOGIN01:01"].case_open is True
+    _tick(ws, _row_of(ws, "GSTLOGIN01:01"))
+    ws._apply_bulk(ACTION_CLOSE)
+    assert ws._case_by_id["GSTLOGIN01:01"].case_open is False
+    assert ws._toast_label.text() == "Nothing changed"
 
 
 def test_row_click_still_selects_the_detail_without_ticking(app):
