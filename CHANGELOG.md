@@ -49,6 +49,13 @@ All notable changes to AayDocCapio are documented here.
 - **Placeholders such as "As Applicable*" no longer appear as dates**
 - **Reference and Case ID can never both show the same number** — an old Case ID that was really a copy of the Reference is no longer shown, the portal's real case number is kept, and the application ID has its own label
 
+#### GST appeal chain, folder due dates and the strict 3-month appeal window (F-133, #133)
+- **Due dates no longer go missing** — when the portal's case list only says "As Applicable*", the real reply/payment due date recorded inside that case's folder is used instead, so those notices now show their date and become overdue at the right time
+- **An appeal now belongs to the order it challenges** — the appeal is a separate portal case, so it used to sit in its own group forever; it is now linked back to the order, one proceeding shows the whole chain, and the order closes with the appeal noted
+- **First appeal window is strictly 3 months** — as decided for this fix, the extra one-month condonation is not counted; an order whose 3 months pass with no appeal is shown as Urgent overdue (still open, just flagged)
+- **The second appeal (Tribunal) clock starts from the appeal order** — 3 months, and it shows as overdue once that window closes
+- **An open appeal is never overdue**, and neither is a hearing
+
 #### GST portal login with captcha solving (F-21)
 - **Automated GST portal login** — a Playwright-based async login that reads the portal's login captcha and signs in, matching the existing ITD automation conventions
 - **Confident captcha reading** — four independent readers (a local CNN via `onnxruntime`, ddddocr at two thresholds, and a multi-render ddddocr vote) with conservative submit rules; unsure reads are refreshed rather than guessed

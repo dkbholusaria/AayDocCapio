@@ -196,7 +196,10 @@ def test_epoch_ms_and_iso_dates_parse_and_compare():
         cases = build_cases(tmp, [], today=date(2026, 4, 1))
         by_ref = {case.ref_id: case for case in cases}
         assert by_ref["N4"].status == "Closed"
-        assert by_ref["O4"].status == "Open"
+        # The order is from 2025-01-01 and this run is 2026-04-01, so its
+        # strict 3-month appeal window has closed with no appeal filed.
+        assert by_ref["O4"].case_open is True
+        assert by_ref["O4"].status == "Urgent overdue"
 
 
 def test_order_stays_open_when_portal_says_closed():

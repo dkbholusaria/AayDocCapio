@@ -109,8 +109,8 @@ _KPI_TABS = {
     "overdue_limitations": "limitations",
 }
 
-_STATUS_FILTERS = ("All", "Open", "Overdue", "Replied", "Remanded",
-                   "Under appeal", "Closed")
+_STATUS_FILTERS = ("All", "Open", "Overdue", "Urgent overdue", "Replied",
+                   "Remanded", "Under appeal", "Closed")
 
 _COLUMNS = ("Issued", "Client / GSTIN", "Type", "Description",
             "Reference / Case ID", "Due", "Amount", "Status", "Chain")

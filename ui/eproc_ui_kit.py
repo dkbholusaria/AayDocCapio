@@ -44,7 +44,7 @@ def _status_tint(status: str):
     key = (status or "").strip().lower()
     if key in ("replied", "closed", "satisfied"):
         return t.success_bg, t.success
-    if key in ("overdue", "limitation expired"):
+    if key in ("overdue", "urgent overdue", "limitation expired"):
         return t.error_bg, t.error
     if key in ("under appeal", "remanded"):
         return t.accent_light, t.accent

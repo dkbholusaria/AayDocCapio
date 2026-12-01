@@ -103,3 +103,46 @@ used as a chain key. Manual close/reopen remains the final word.
   Limitations tab then says so rather than inventing dates.
 - Quarantined folders accumulate until the user removes them; the delete
   confirmation shows the destination path each time.
+
+## Amendment — F-133 (2026-12-01)
+
+Issue [#133](https://github.com/dkbholusaria/AayDocCapio/issues/133). Three
+gaps found after the live-portal check, with the decisions taken:
+
+### A1. The case-folder date wins over the portal's placeholder
+
+Decision 5 still holds: the parser archives the portal's text verbatim, so a
+case-task row keeps `due_date: "As Applicable*"`. What was missing is that the
+case folder for that row carries real dates (`sdtls.dtscn.replyDuedt`,
+`pymtDuedt`, `sdtls.dtorder.duedt`). Those are now persisted alongside the row
+(`reply_due_date`, `payment_due_date`, `hearing_date`, `order_date`, tax
+period) and used as the fallback for the due date, so a real date is never
+replaced by a blank and a notice no longer stays "Open" for ever.
+
+### A2. An appeal is a separate portal case — link it, do not hope it shares an id
+
+Live check: an appeal has its own `caseId` *and* its own ARN; the only link to
+the order it challenges is `appItem.itemJson.orddtl.ordnum`, which equals the
+appealed order's reference. Grouping by case id alone left the appeal in a
+separate proceeding for ever. Chains are now built with an alias step:
+appeal chain key → the chain key of the order whose `ref_id` matches the
+appealed order number. A filed appeal closes that order (B-134 keeps it open
+only while no appeal exists) and keeps the whole history in one chain.
+
+### A3. Section 107 is strictly three months
+
+The earlier implementation counted three months plus the one-month
+condonation. Per the reporting decision for F-133, the condonation month is
+**not** counted: 3 months from the order's date, no appeal by then → the order
+is `Urgent overdue` (still open). This is deliberately stricter than the
+statute allows and must be revisited if a condonation-aware view is wanted.
+
+Consequently the s.107 clock is attached to **demand orders** (the appealable
+order), and s.112 to the **appeal order** — the previous code gated both on the
+appeal order, so a plain DRC-07 order never got its first-appeal clock.
+
+### A4. New status words
+
+`Urgent overdue` is added to the case status vocabulary and the status filter:
+an open demand order whose s.107 window has closed with no appeal. An open
+appeal and a scheduled hearing are never marked overdue.
