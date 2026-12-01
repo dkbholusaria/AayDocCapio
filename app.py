@@ -5287,7 +5287,8 @@ class AayDocCapioApp(QMainWindow):
         if not hasattr(self, "lbl_calendar_sync"):
             return
         from core.litigation.caldav_service import status_text
-        text = status_text(self.vault.get_calendar_settings())
+        text = status_text(self.vault.get_calendar_settings(),
+                           self.vault.get_ntfy_settings())
         self.lbl_calendar_sync.setText(text)
         self.lbl_calendar_sync.setToolTip(text)
 

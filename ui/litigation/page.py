@@ -50,6 +50,8 @@ class LitigationPage(QWidget):
         self._loaded = False
         self._sync_bridge = None
         self._syncing = False
+        self._ntfy_bridge = None
+        self._ntfy_sending = False
 
         self._build_shell()
         self.refresh()
@@ -95,8 +97,9 @@ class LitigationPage(QWidget):
 
     def refresh_calendar_status(self):
         from core.litigation.caldav_service import status_text
-        self._calendar.set_sync_status(
-            status_text(self._vault.get_calendar_settings()))
+        self._calendar.set_sync_status(status_text(
+            self._vault.get_calendar_settings(),
+            self._vault.get_ntfy_settings()))
 
     def _open_calendar_sync(self):
         from ui.calendar_sync_dialog import CalendarSyncDialog
@@ -111,8 +114,11 @@ class LitigationPage(QWidget):
         if self._syncing:
             return
         cfg = self._vault.get_calendar_settings()
-        if not (cfg.get("calendar_auto_sync") and cfg.get("calendar_url")
-                and cfg.get("calendar_password")):
+        caldav_ready = bool(cfg.get("calendar_url") and cfg.get("calendar_password"))
+        if not (caldav_ready and cfg.get("calendar_auto_sync")):
+            # No usable automatic CalDAV path: let ntfy carry the reminders.
+            if not caldav_ready:
+                self._send_ntfy_fallback("CalDAV is not connected")
             return
         cases, events, matters = self.calendar_data()
         self._syncing = True
@@ -152,6 +158,67 @@ class LitigationPage(QWidget):
         self._syncing = False
         self._sync_bridge = None
         self._calendar.set_sync_status(f"Auto-sync failed: {message}")
+        self._send_ntfy_fallback(f"Calendar sync failed: {message}")
+
+    def _send_ntfy_fallback(self, reason: str = "", digest: bool = True):
+        if self._ntfy_sending:
+            return
+        ncfg = self._vault.get_ntfy_settings()
+        if not (ncfg.get("ntfy_enabled") and ncfg.get("ntfy_topic")):
+            return
+        cases, events, matters = self.calendar_data()
+        self._ntfy_sending = True
+        bridge = _SyncBridge(self)
+        self._ntfy_bridge = bridge
+        bridge.done.connect(self._on_ntfy_fallback_done)
+        bridge.failed.connect(self._on_ntfy_fallback_failed)
+
+        def work():
+            from core.litigation import ntfy
+            try:
+                reminders = ntfy.send_reminders(ncfg, cases, events, matters)
+                state = reminders.get("state")
+                statuses = [reminders.get("status", "")]
+                if digest and not reminders.get("sent"):
+                    next_cfg = dict(ncfg, ntfy_last_sent=state or {})
+                    sent = ntfy.send_digest(
+                        next_cfg, cases, events, matters, force=False)
+                    if sent.get("state") is not None:
+                        state = sent["state"]
+                    statuses.append(sent.get("status", ""))
+                result = {
+                    "state": state,
+                    "status": " ".join(s for s in statuses if s),
+                    "reason": reason,
+                }
+            except Exception as exc:  # noqa: BLE001 — shown in the footer
+                try:
+                    bridge.failed.emit(str(exc))
+                except RuntimeError:
+                    pass
+                return
+            try:
+                bridge.done.emit(result)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_ntfy_fallback_done(self, result):
+        self._ntfy_sending = False
+        self._ntfy_bridge = None
+        cfg = self._vault.get_ntfy_settings()
+        if result.get("state") is not None:
+            cfg["ntfy_last_sent"] = result["state"]
+        cfg["ntfy_last_status"] = result.get("status", "")
+        self._vault.save_ntfy_settings(cfg)
+        if result.get("status"):
+            self._calendar.set_sync_status(f"ntfy: {result['status']}")
+
+    def _on_ntfy_fallback_failed(self, message):
+        self._ntfy_sending = False
+        self._ntfy_bridge = None
+        self._calendar.set_sync_status(f"ntfy fallback failed: {message}")
 
     # -- shell ----------------------------------------------------------
 

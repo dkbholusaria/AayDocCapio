@@ -1,4 +1,10 @@
-"""ui/calendar_sync_dialog.py — CalDAV settings and manual sync (F-45)."""
+"""ui/calendar_sync_dialog.py — CalDAV sync and ntfy reminders (F-45).
+
+Two delivery channels for litigation deadlines:
+
+- CalDAV: open deadlines are pushed into the user's own calendar.
+- ntfy: push reminders, used when CalDAV is not connected or a sync fails.
+"""
 
 from __future__ import annotations
 
@@ -7,13 +13,14 @@ import threading
 from PyQt6.QtCore import QObject, pyqtSignal
 from PyQt6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel, QLineEdit,
-    QVBoxLayout,
+    QTabWidget, QVBoxLayout, QWidget,
 )
 
+from core.litigation import ntfy
 from core.litigation.caldav_client import CalDAVError
 from core.litigation.caldav_service import (
-    DEFAULT_CALENDAR_NAME, create_app_calendar, status_text, sync_calendar,
-    test_connection,
+    DEFAULT_CALENDAR_NAME, create_app_calendar, status_text as caldav_status,
+    sync_calendar, test_connection,
 )
 from ui._theme import _t
 from ui.helpers import _btn, _lbl
@@ -57,6 +64,23 @@ _PRESETS = [
     },
 ]
 
+_NTFY_SEVERITIES = [
+    ("default", "Default"),
+    ("high", "High"),
+    ("max", "Urgent"),
+    ("low", "Low"),
+    ("min", "Minimal"),
+]
+
+_NTFY_AUTH_MODES = [
+    ("", "No login (public or reserved topic)"),
+    ("basic", "Username and password"),
+    ("token", "Access token"),
+]
+
+_DAYS = [(7, "7 days before"), (5, "5 days before"), (3, "3 days before"),
+         (2, "2 days before"), (1, "1 day before")]
+
 
 class _Bridge(QObject):
     """Signal bridge for a daemon worker thread (safe on app exit)."""
@@ -66,7 +90,7 @@ class _Bridge(QObject):
 
 
 class CalendarSyncDialog(QDialog):
-    """Connect a CalDAV account and push litigation deadlines to it."""
+    """Connect a CalDAV account and/or ntfy reminders to the litigation calendar."""
 
     synced = pyqtSignal()
 
@@ -79,16 +103,15 @@ class CalendarSyncDialog(QDialog):
         self._help = ""
         self._last_preset_server = ""
         self.setWindowTitle("Calendar Sync")
-        self.setMinimumWidth(640)
+        self.setMinimumWidth(680)
         self.setModal(True)
         self._build_ui()
         self._load()
 
     # -- build ----------------------------------------------------------
 
-    def _build_ui(self):
-        t = _t()
-        field_ss = (
+    def _field_ss(self, t):
+        return (
             f"QLineEdit{{border:1px solid {t.border};border-radius:6px;"
             f"padding:6px 10px;font-size:12px;background:{t.bg_input};"
             f"color:{t.text_primary};}}"
@@ -99,42 +122,95 @@ class CalendarSyncDialog(QDialog):
             f"QComboBox QAbstractItemView{{background:{t.bg_input};"
             f"color:{t.text_primary};selection-background-color:{t.accent};}}"
         )
+
+    def _apply_theme(self):
+        t = _t()
         self.setStyleSheet(
             f"QDialog{{background:{t.bg_window};}}"
             f"QLabel{{color:{t.text_primary};background:transparent;}}"
-            + field_ss
+            f"QTabBar::tab{{background:{t.bg_panel};color:{t.text_muted};"
+            f"padding:6px 14px;border:1px solid {t.border};"
+            f"border-bottom:none;border-radius:6px 6px 0 0;margin-right:2px;"
+            f"font-size:12px;}}"
+            f"QTabBar::tab:selected{{background:{t.accent};color:{t.accent_text};"
+            f"border-color:{t.accent};font-weight:600;}}"
+            f"QTabWidget::pane{{border:1px solid {t.border};border-radius:0 6px 6px 6px;}}"
+            + self._field_ss(t)
         )
+        self._status.setStyleSheet(
+            f"background:{t.bg_panel};border:1px solid {t.border};"
+            f"border-radius:6px;padding:8px 10px;font-size:11px;"
+            f"color:{t.text_muted};")
+        self._help_lbl.setStyleSheet(
+            f"background:{t.accent_light};color:{t.accent};"
+            f"border-left:3px solid {t.accent};border-radius:0 6px 6px 0;"
+            f"padding:8px 10px;font-size:11px;")
+        self._ntfy_help.setStyleSheet(self._help_lbl.styleSheet())
 
+    def _build_ui(self):
+        t = _t()
         outer = QVBoxLayout(self)
         outer.setContentsMargins(20, 16, 20, 16)
         outer.setSpacing(10)
 
         outer.addWidget(_lbl("Calendar Sync", 15, bold=True))
         outer.addWidget(_lbl(
-            "Show litigation deadlines on your phone or another computer "
-            "through your own CalDAV calendar.", 10, color=t.text_muted))
+            "Send litigation deadlines to your own calendar, or push "
+            "reminders to your phone.", 10, color=t.text_muted))
 
-        form = QVBoxLayout()
-        form.setSpacing(4)
+        self._tabs = QTabWidget()
+        self._tabs.addTab(self._build_caldav_tab(), "CalDAV Calendar")
+        self._tabs.addTab(self._build_ntfy_tab(), "ntfy Reminders (fallback)")
+        outer.addWidget(self._tabs, 1)
 
-        form.addWidget(_lbl("Provider", 10, bold=True, color=t.text_muted))
+        self._status = QLabel("")
+        self._status.setWordWrap(True)
+        self._status.setMinimumHeight(38)
+        outer.addWidget(self._status)
+
+        footer = QHBoxLayout()
+        footer.setSpacing(8)
+        self._disconnect_btn = _btn("Disconnect CalDAV", "outline", height=34)
+        self._disconnect_btn.clicked.connect(self._disconnect)
+        footer.addWidget(self._disconnect_btn)
+        footer.addStretch(1)
+        self._save_btn = _btn("Save", "secondary", height=34)
+        self._save_btn.clicked.connect(lambda: self._save_all(notify=True))
+        footer.addWidget(self._save_btn)
+        self._sync_btn = _btn("Sync Now", "primary", height=34)
+        self._sync_btn.setToolTip("Push open deadlines to CalDAV and send any due ntfy reminders")
+        self._sync_btn.clicked.connect(self._sync)
+        footer.addWidget(self._sync_btn)
+        self._close_btn = _btn("Close", "outline", height=34)
+        self._close_btn.clicked.connect(self.reject)
+        footer.addWidget(self._close_btn)
+        outer.addLayout(footer)
+        self._apply_theme()
+
+    def _build_caldav_tab(self):
+        t = _t()
+        page = QVBoxLayout()
+        page.setContentsMargins(14, 12, 14, 12)
+        page.setSpacing(4)
+
+        page.addWidget(_lbl("Provider", 10, bold=True, color=t.text_muted))
         self._provider = QComboBox()
         for preset in _PRESETS:
             self._provider.addItem(preset["name"], preset["key"])
         self._provider.currentIndexChanged.connect(self._on_provider)
-        form.addWidget(self._provider)
+        page.addWidget(self._provider)
 
-        form.addWidget(_lbl("Server address", 10, bold=True, color=t.text_muted))
+        page.addWidget(_lbl("Server address", 10, bold=True, color=t.text_muted))
         self._server = QLineEdit()
         self._server.setFixedHeight(34)
-        form.addWidget(self._server)
+        page.addWidget(self._server)
 
-        form.addWidget(_lbl("Username / email", 10, bold=True, color=t.text_muted))
+        page.addWidget(_lbl("Username / email", 10, bold=True, color=t.text_muted))
         self._username = QLineEdit()
         self._username.setFixedHeight(34)
-        form.addWidget(self._username)
+        page.addWidget(self._username)
 
-        form.addWidget(_lbl("App password", 10, bold=True, color=t.text_muted))
+        page.addWidget(_lbl("App password", 10, bold=True, color=t.text_muted))
         pwd_row = QHBoxLayout()
         pwd_row.setSpacing(8)
         self._password = QLineEdit()
@@ -146,18 +222,14 @@ class CalendarSyncDialog(QDialog):
             lambda on: self._password.setEchoMode(
                 QLineEdit.EchoMode.Normal if on else QLineEdit.EchoMode.Password))
         pwd_row.addWidget(self._show_pwd)
-        form.addLayout(pwd_row)
+        page.addLayout(pwd_row)
 
         self._help_lbl = QLabel("")
         self._help_lbl.setWordWrap(True)
-        self._help_lbl.setStyleSheet(
-            f"background:{t.accent_light};color:{t.accent};"
-            f"border-left:3px solid {t.accent};border-radius:0 6px 6px 0;"
-            f"padding:8px 10px;font-size:11px;")
         self._help_lbl.hide()
-        form.addWidget(self._help_lbl)
+        page.addWidget(self._help_lbl)
 
-        form.addWidget(_lbl("Calendar", 10, bold=True, color=t.text_muted))
+        page.addWidget(_lbl("Calendar", 10, bold=True, color=t.text_muted))
         cal_row = QHBoxLayout()
         cal_row.setSpacing(8)
         self._calendar = QComboBox()
@@ -171,46 +243,114 @@ class CalendarSyncDialog(QDialog):
             f"Create a new calendar named {DEFAULT_CALENDAR_NAME}")
         self._create_btn.clicked.connect(self._create)
         cal_row.addWidget(self._create_btn)
-        form.addLayout(cal_row)
+        page.addLayout(cal_row)
 
-        form.addSpacing(4)
+        page.addSpacing(4)
         self._hide_details = QCheckBox("Hide client name and case details")
         self._hide_details.setToolTip(
             "Off by default: events show the client, court, case type and AY. "
             "Turn on if you share this calendar with other people.")
-        form.addWidget(self._hide_details)
+        page.addWidget(self._hide_details)
         self._include_pan = QCheckBox("Include PAN in the event description")
-        form.addWidget(self._include_pan)
+        page.addWidget(self._include_pan)
         self._auto_sync = QCheckBox("Sync automatically after a refresh")
-        form.addWidget(self._auto_sync)
+        page.addWidget(self._auto_sync)
 
-        outer.addLayout(form)
+        self._caldav_status = QLabel("")
+        self._caldav_status.setWordWrap(True)
+        self._caldav_status.setStyleSheet(
+            f"color:{t.text_muted};font-size:11px;padding-top:6px;")
+        page.addWidget(self._caldav_status)
+        page.addStretch(1)
 
-        self._status = QLabel("")
-        self._status.setWordWrap(True)
-        self._status.setMinimumHeight(38)
-        self._status.setStyleSheet(
-            f"background:{t.bg_panel};border:1px solid {t.border};"
-            f"border-radius:6px;padding:8px 10px;font-size:11px;"
-            f"color:{t.text_muted};")
-        outer.addWidget(self._status)
+        host = QWidget()
+        host.setLayout(page)
+        return host
 
-        footer = QHBoxLayout()
-        footer.setSpacing(8)
-        self._disconnect_btn = _btn("Disconnect", "outline", height=34)
-        self._disconnect_btn.clicked.connect(self._disconnect)
-        footer.addWidget(self._disconnect_btn)
-        footer.addStretch(1)
-        self._save_btn = _btn("Save", "secondary", height=34)
-        self._save_btn.clicked.connect(lambda: self._save(notify=True))
-        footer.addWidget(self._save_btn)
-        self._sync_btn = _btn("Sync Now", "primary", height=34)
-        self._sync_btn.clicked.connect(self._sync)
-        footer.addWidget(self._sync_btn)
-        self._close_btn = _btn("Close", "outline", height=34)
-        self._close_btn.clicked.connect(self.reject)
-        footer.addWidget(self._close_btn)
-        outer.addLayout(footer)
+    def _build_ntfy_tab(self):
+        t = _t()
+        page = QVBoxLayout()
+        page.setContentsMargins(14, 12, 14, 12)
+        page.setSpacing(4)
+
+        self._ntfy_enabled = QCheckBox("Send deadline reminders with ntfy")
+        page.addWidget(self._ntfy_enabled)
+
+        self._ntfy_help = QLabel(
+            "ntfy is a free push service for phones and desktops. Use it as a "
+            "fallback when no CalDAV calendar is connected, or alongside it "
+            "for alerts. Install the ntfy app, subscribe to your topic, and "
+            "reminders arrive as notifications. Anyone who knows the topic "
+            "name can read it, so pick a long, hard-to-guess topic or add a "
+            "login.")
+        self._ntfy_help.setWordWrap(True)
+        page.addWidget(self._ntfy_help)
+
+        page.addWidget(_lbl("Server", 10, bold=True, color=t.text_muted))
+        self._ntfy_url = QLineEdit()
+        self._ntfy_url.setFixedHeight(34)
+        page.addWidget(self._ntfy_url)
+
+        page.addWidget(_lbl("Topic (a private, hard-to-guess name)", 10,
+                            bold=True, color=t.text_muted))
+        self._ntfy_topic = QLineEdit()
+        self._ntfy_topic.setFixedHeight(34)
+        self._ntfy_topic.setPlaceholderText("e.g. aaydoc-7xk2m-9qp4v")
+        page.addWidget(self._ntfy_topic)
+
+        page.addWidget(_lbl("Login", 10, bold=True, color=t.text_muted))
+        self._ntfy_auth = QComboBox()
+        for value, label in _NTFY_AUTH_MODES:
+            self._ntfy_auth.addItem(label, value)
+        self._ntfy_auth.currentIndexChanged.connect(self._on_ntfy_auth)
+        page.addWidget(self._ntfy_auth)
+
+        self._ntfy_secret_lbl = _lbl("", 10, bold=True, color=t.text_muted)
+        self._ntfy_secret = QLineEdit()
+        self._ntfy_secret.setEchoMode(QLineEdit.EchoMode.Password)
+        self._ntfy_secret.setFixedHeight(34)
+        page.addWidget(self._ntfy_secret_lbl)
+        page.addWidget(self._ntfy_secret)
+
+        page.addWidget(_lbl("Remind me", 10, bold=True, color=t.text_muted))
+        days_row = QHBoxLayout()
+        days_row.setSpacing(10)
+        self._ntfy_days = {}
+        for value, label in _DAYS:
+            box = QCheckBox(label)
+            self._ntfy_days[value] = box
+            days_row.addWidget(box)
+        days_row.addStretch(1)
+        page.addLayout(days_row)
+        self._ntfy_morning = QCheckBox("On the day itself")
+        page.addWidget(self._ntfy_morning)
+
+        page.addWidget(_lbl("Priority", 10, bold=True, color=t.text_muted))
+        self._ntfy_priority = QComboBox()
+        for value, label in _NTFY_SEVERITIES:
+            self._ntfy_priority.addItem(label, value)
+        page.addWidget(self._ntfy_priority)
+
+        page.addSpacing(6)
+        self._ntfy_fallback = QCheckBox(
+            "Also push a digest when CalDAV sync fails or is not connected")
+        self._ntfy_fallback.setChecked(True)
+        self._ntfy_fallback.setToolTip(
+            "Normal deadlines still appear in CalDAV. Use ntfy as the safety "
+            "net so a broken sync never means a missed hearing.")
+        page.addWidget(self._ntfy_fallback)
+
+        test_row = QHBoxLayout()
+        test_row.addStretch(1)
+        self._ntfy_test_btn = _btn("Send Test Notification", "outline", height=34)
+        self._ntfy_test_btn.clicked.connect(self._ntfy_test)
+        test_row.addWidget(self._ntfy_test_btn)
+        page.addLayout(test_row)
+        page.addStretch(1)
+
+        host = QWidget()
+        host.setLayout(page)
+        return host
 
     # -- load / collect -------------------------------------------------
 
@@ -232,9 +372,41 @@ class CalendarSyncDialog(QDialog):
             self._calendar.addItem(
                 cfg.get("calendar_name") or "Saved calendar",
                 cfg["calendar_url"])
-        self._status.setText(status_text(cfg))
+        self._caldav_status.setText(caldav_status(cfg))
 
-    def _collect(self, require_calendar: bool = True) -> dict:
+        ncfg = self._vault.get_ntfy_settings()
+        self._ntfy_enabled.setChecked(bool(ncfg.get("ntfy_enabled")))
+        self._ntfy_url.setText(ncfg.get("ntfy_url") or ntfy.DEFAULT_URL)
+        self._ntfy_topic.setText(ncfg.get("ntfy_topic") or "")
+        mode = ncfg.get("ntfy_secret_mode") or ""
+        idx = self._ntfy_auth.findData(mode)
+        self._ntfy_auth.setCurrentIndex(idx if idx >= 0 else 0)
+        self._ntfy_secret.setText(ncfg.get("ntfy_secret") or "")
+        days = set(int(d) for d in (ncfg.get("ntfy_notify_days") or []))
+        for value, box in self._ntfy_days.items():
+            box.setChecked(value in days)
+        if not days:
+            self._ntfy_days[7].setChecked(True)
+            self._ntfy_days[1].setChecked(True)
+        self._ntfy_morning.setChecked(bool(ncfg.get("ntfy_notify_morning", True)))
+        idx = self._ntfy_priority.findData(ncfg.get("ntfy_priority") or "default")
+        self._ntfy_priority.setCurrentIndex(max(0, idx))
+        self._on_ntfy_auth()
+        self._set_ntfy_enabled(self._ntfy_enabled.isChecked())
+        self._ntfy_enabled.toggled.connect(self._set_ntfy_enabled)
+        self._status.setText(self._combined_status())
+
+    def _combined_status(self) -> str:
+        parts = [caldav_status(self._vault.get_calendar_settings())]
+        ncfg = self._vault.get_ntfy_settings()
+        if ncfg.get("ntfy_enabled"):
+            topic = ncfg.get("ntfy_topic") or "no topic"
+            parts.append(f"ntfy reminders on ({topic})")
+        else:
+            parts.append("ntfy reminders off")
+        return " · ".join(parts)
+
+    def _collect_caldav(self, require_calendar: bool = True) -> dict:
         calendar_url = self._calendar.currentData() or ""
         if require_calendar and not calendar_url:
             raise CalDAVError("Choose or create a calendar first.")
@@ -252,9 +424,24 @@ class CalendarSyncDialog(QDialog):
             "calendar_auto_sync": self._auto_sync.isChecked(),
         }
 
-    def _save(self, notify: bool = False) -> dict | None:
+    def _collect_ntfy(self) -> dict:
+        mode = self._ntfy_auth.currentData() or ""
+        return {
+            "ntfy_enabled": self._ntfy_enabled.isChecked(),
+            "ntfy_url": self._ntfy_url.text().strip() or ntfy.DEFAULT_URL,
+            "ntfy_topic": self._ntfy_topic.text().strip(),
+            "ntfy_secret_mode": mode,
+            "ntfy_secret": self._ntfy_secret.text() if mode else "",
+            "ntfy_priority": self._ntfy_priority.currentData() or "default",
+            "ntfy_notify_days": sorted(
+                (value for value, box in self._ntfy_days.items()
+                 if box.isChecked()), reverse=True),
+            "ntfy_notify_morning": self._ntfy_morning.isChecked(),
+        }
+
+    def _save_caldav(self) -> dict | None:
         try:
-            cfg = self._collect(require_calendar=False)
+            cfg = self._collect_caldav(require_calendar=False)
         except CalDAVError as exc:
             self._status.setText(str(exc))
             return None
@@ -269,9 +456,23 @@ class CalendarSyncDialog(QDialog):
             cfg["calendar_last_status"] = ""
         self._vault.save_calendar_settings(cfg)
         self._cfg = self._vault.get_calendar_settings()
-        if notify:
-            self._status.setText("Saved. " + status_text(self._cfg))
         return cfg
+
+    def _save_ntfy(self) -> dict | None:
+        cfg = self._collect_ntfy()
+        old = self._vault.get_ntfy_settings()
+        cfg["ntfy_last_sent"] = old.get("ntfy_last_sent") or {}
+        cfg["ntfy_last_status"] = old.get("ntfy_last_status") or ""
+        self._vault.save_ntfy_settings(cfg)
+        return self._vault.get_ntfy_settings()
+
+    def _save_all(self, notify: bool = False):
+        self._save_caldav()
+        self._save_ntfy()
+        self._caldav_status.setText(caldav_status(self._vault.get_calendar_settings()))
+        if notify:
+            self._status.setText("Saved. " + self._combined_status())
+        self.synced.emit()
 
     # -- provider -------------------------------------------------------
 
@@ -286,6 +487,32 @@ class CalendarSyncDialog(QDialog):
         self._help = preset.get("help", "")
         self._help_lbl.setText(self._help)
         self._help_lbl.setVisible(bool(self._help))
+
+    def _on_ntfy_auth(self):
+        mode = self._ntfy_auth.currentData() or ""
+        enabled = self._ntfy_enabled.isChecked() if hasattr(self, "_ntfy_enabled") else True
+        show = bool(mode)
+        if mode == "basic":
+            self._ntfy_secret_lbl.setText("Username and password (user:password)")
+            self._ntfy_secret.setPlaceholderText("user:password")
+        else:
+            self._ntfy_secret_lbl.setText("Access token")
+            self._ntfy_secret.setPlaceholderText("tk_…")
+        self._ntfy_secret.setVisible(show)
+        self._ntfy_secret_lbl.setVisible(show)
+        self._ntfy_secret.setEnabled(enabled and show)
+
+    def _set_ntfy_enabled(self, enabled: bool):
+        mode = self._ntfy_auth.currentData() or ""
+        for widget in (self._ntfy_url, self._ntfy_topic, self._ntfy_auth,
+                       self._ntfy_priority, self._ntfy_morning,
+                       self._ntfy_fallback, self._ntfy_test_btn,
+                       self._ntfy_secret_lbl):
+            widget.setEnabled(enabled)
+        for box in self._ntfy_days.values():
+            box.setEnabled(enabled)
+        self._on_ntfy_auth()
+        self._ntfy_secret.setEnabled(enabled and bool(mode))
 
     # -- worker ---------------------------------------------------------
 
@@ -329,16 +556,17 @@ class CalendarSyncDialog(QDialog):
 
     def _set_busy(self, busy: bool, message: str = ""):
         for button in (self._test_btn, self._create_btn, self._save_btn,
-                       self._sync_btn, self._disconnect_btn, self._close_btn):
+                       self._sync_btn, self._disconnect_btn, self._close_btn,
+                       self._ntfy_test_btn):
             button.setEnabled(not busy)
         if busy and message:
             self._status.setText(message)
 
-    # -- actions --------------------------------------------------------
+    # -- CalDAV actions -------------------------------------------------
 
     def _test(self):
         try:
-            cfg = self._collect(require_calendar=False)
+            cfg = self._collect_caldav(require_calendar=False)
         except CalDAVError as exc:
             self._status.setText(str(exc))
             return
@@ -363,7 +591,7 @@ class CalendarSyncDialog(QDialog):
 
     def _create(self):
         try:
-            cfg = self._collect(require_calendar=False)
+            cfg = self._collect_caldav(require_calendar=False)
         except CalDAVError as exc:
             self._status.setText(str(exc))
             return
@@ -378,34 +606,100 @@ class CalendarSyncDialog(QDialog):
         self._status.setText(
             f"Calendar '{calendar['name']}' is ready. Click Save, then Sync Now.")
 
-    def _sync(self):
-        cfg = self._save(notify=False)
-        if not cfg:
+    # -- ntfy actions ---------------------------------------------------
+
+    def _ntfy_test(self):
+        cfg = self._collect_ntfy()
+        if not cfg["ntfy_topic"]:
+            self._status.setText("Enter an ntfy topic first.")
             return
-        if not cfg.get("calendar_url"):
-            self._status.setText("Choose or create a calendar first.")
-            return
+        self._run(lambda: ntfy.test_settings(cfg), self._on_ntfy_tested)
+
+    def _on_ntfy_tested(self, result):
+        self._status.setText(result.get("status", "Test notification sent."))
+
+    def _record_ntfy(self, result: dict):
+        cfg = self._vault.get_ntfy_settings()
+        if result.get("state") is not None:
+            cfg["ntfy_last_sent"] = result["state"]
+        cfg["ntfy_last_status"] = result.get("status", "")
+        self._vault.save_ntfy_settings(cfg)
+
+    # -- sync -----------------------------------------------------------
+
+    def _data(self):
         try:
             data = self._data_provider() or ([], [], {})
             cases, events, matters = data
         except Exception as exc:  # noqa: BLE001
             self._status.setText(f"Could not read litigation data: {exc}")
-            return
-        self._run(lambda: sync_calendar(cfg, cases, events, matters),
-                  self._on_synced)
+            return None
+        return cases, events, matters
 
-    def _on_synced(self, result):
-        cfg = self._vault.get_calendar_settings()
-        cfg["calendar_event_map"] = result["map"]
-        cfg["calendar_last_sync"] = result["timestamp"]
-        cfg["calendar_last_status"] = result["status"]
-        self._vault.save_calendar_settings(cfg)
-        self._status.setText(f"{result['status']} ({result['timestamp']}).")
-        if result["errors"]:
-            first = result["errors"][:2]
-            self._status.setToolTip("\n".join(result["errors"]))
-            self._status.setText(
-                self._status.text() + " First problem: " + first[0])
+    def _sync(self):
+        caldav_cfg = self._save_caldav()
+        ntfy_cfg = self._save_ntfy()
+        data = self._data()
+        if data is None:
+            return
+        cases, events, matters = data
+
+        fallback_enabled = self._ntfy_fallback.isChecked()
+
+        def work():
+            result = {"caldav": None, "caldav_error": "", "ntfy": None}
+
+            def do_ntfy(fallback_reason: str = ""):
+                if not ntfy_cfg.get("ntfy_enabled"):
+                    return
+                sent = ntfy.send_reminders(ntfy_cfg, cases, events, matters)
+                if fallback_reason and fallback_enabled and not sent.get("sent"):
+                    digest = ntfy.send_digest(
+                        ntfy_cfg, cases, events, matters, force=True)
+                    if digest.get("sent") and digest.get("state") is not None:
+                        sent["state"] = dict(digest["state"],
+                                             **{"reminders": (sent.get("state") or {})
+                                                .get("reminders", {})})
+                    sent["status"] = f"{sent['status']} — {digest['status']}"
+                result["ntfy"] = sent
+
+            if caldav_cfg and caldav_cfg.get("calendar_url"):
+                try:
+                    result["caldav"] = sync_calendar(
+                        caldav_cfg, cases, events, matters)
+                    do_ntfy()
+                except Exception as exc:  # noqa: BLE001
+                    result["caldav_error"] = str(exc)
+                    do_ntfy(fallback_reason=str(exc))
+            else:
+                do_ntfy(fallback_reason="CalDAV is not connected")
+            return result
+
+        self._run(work, self._on_sync_done)
+
+    def _on_sync_done(self, result):
+        lines = []
+        caldav = result.get("caldav")
+        if caldav:
+            cfg = self._vault.get_calendar_settings()
+            cfg["calendar_event_map"] = caldav["map"]
+            cfg["calendar_last_sync"] = caldav["timestamp"]
+            cfg["calendar_last_status"] = caldav["status"]
+            self._vault.save_calendar_settings(cfg)
+            self._caldav_status.setText(caldav_status(cfg))
+            lines.append(f"Calendar: {caldav['status']} ({caldav['timestamp']}).")
+            if caldav["errors"]:
+                lines.append(f"First problem: {caldav['errors'][0]}")
+        elif result.get("caldav_error"):
+            lines.append(f"Calendar sync failed: {result['caldav_error']}")
+        elif not self._calendar.currentData():
+            lines.append("Calendar: not connected.")
+
+        ntfy_result = result.get("ntfy")
+        if ntfy_result:
+            self._record_ntfy(ntfy_result)
+            lines.append(f"ntfy: {ntfy_result.get('status', '')}")
+        self._status.setText(" ".join(l for l in lines if l))
         self.synced.emit()
 
     def _disconnect(self):
@@ -420,6 +714,7 @@ class CalendarSyncDialog(QDialog):
         })
         self._vault.save_calendar_settings(cfg)
         self._calendar.clear()
+        self._caldav_status.setText(caldav_status(self._vault.get_calendar_settings()))
         self._status.setText("Disconnected. Existing external events were left untouched.")
         self.synced.emit()
 
@@ -427,13 +722,15 @@ class CalendarSyncDialog(QDialog):
 
     def closeEvent(self, event):
         if self._busy:
-            self._status.setText("Please wait for the current calendar request to finish.")
+            self._status.setText("Please wait for the current request to finish.")
             event.ignore()
             return
         super().closeEvent(event)
 
     def reject(self):
         if self._busy:
-            self._status.setText("Please wait for the current calendar request to finish.")
+            self._status.setText("Please wait for the current request to finish.")
             return
+        self._save_caldav()
+        self._save_ntfy()
         super().reject()

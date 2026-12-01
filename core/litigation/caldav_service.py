@@ -161,15 +161,26 @@ def sync_calendar(cfg: dict, cases, events, matters: dict | None = None) -> dict
     }
 
 
-def status_text(cfg: dict) -> str:
-    """Short line for the litigation calendar footer."""
+def status_text(cfg: dict, ntfy_cfg: dict | None = None) -> str:
+    """Short line for the litigation calendar footer.
+
+    Includes the ntfy fallback state so a user can see at a glance which
+    channel is delivering reminders.
+    """
+    ntfy_on = bool((ntfy_cfg or {}).get("ntfy_enabled"))
+    ntfy_topic = (ntfy_cfg or {}).get("ntfy_topic") or ""
     if not (cfg.get("calendar_url") or "").strip():
-        return "Calendar sync not connected"
+        line = "Calendar sync not connected"
+        return line + (" · ntfy reminders on" if ntfy_on else "")
     if cfg.get("calendar_last_status"):
         when = cfg.get("calendar_last_sync") or ""
-        return (f"Synced {when}: {cfg['calendar_last_status']}"
+        line = (f"Synced {when}: {cfg['calendar_last_status']}"
                 if when else cfg["calendar_last_status"])
-    return f"Connected to {cfg.get('calendar_name') or 'calendar'}"
+    else:
+        line = f"Connected to {cfg.get('calendar_name') or 'calendar'}"
+    if ntfy_on:
+        line += " · ntfy reminders on" + (f" ({ntfy_topic})" if ntfy_topic else "")
+    return line
 
 
 __all__ = [

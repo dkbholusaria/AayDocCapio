@@ -1263,6 +1263,66 @@ class VaultManager:
                 self.encrypt_password(password) if password else "")
         self._save_raw(raw_data)
 
+    # --- ntfy push reminders (F-45) ---
+
+    _NTFY_DEFAULTS = {
+        "ntfy_enabled": False,
+        "ntfy_url": "https://ntfy.sh",
+        "ntfy_topic": "",
+        "ntfy_auth_enc": "",
+        "ntfy_token_enc": "",
+        "ntfy_priority": "default",   # min | low | default | high | max
+        "ntfy_notify_days": [7, 1],   # days before an open deadline
+        "ntfy_notify_morning": True,  # also remind on the day itself
+        "ntfy_last_sent": {},         # {event_uid: {"hash": str, "ts": str}}
+        "ntfy_last_status": "",
+    }
+
+    def get_ntfy_settings(self) -> dict:
+        """Return ntfy reminder settings with the auth secret decrypted."""
+        raw = self._get_raw().get("settings", {})
+        cfg = {}
+        for key, default in self._NTFY_DEFAULTS.items():
+            value = raw.get(key, default)
+            if isinstance(default, dict):
+                value = dict(value or {})
+            elif isinstance(default, list):
+                value = list(value or [])
+            elif isinstance(default, bool):
+                value = bool(value)
+            cfg[key] = value
+        mode, _, secret = (cfg.pop("ntfy_auth_enc", "") or "").partition(":")
+        legacy = cfg.pop("ntfy_token_enc", "") or ""
+        if mode not in ("basic", "token"):
+            mode, secret = ("token", legacy) if legacy else ("", "")
+        cfg["ntfy_secret_mode"] = mode
+        cfg["ntfy_secret"] = self.decrypt_password(secret or "")
+        return cfg
+
+    def save_ntfy_settings(self, cfg: dict):
+        """Save ntfy settings.
+
+        ``ntfy_secret`` is plain text with ``ntfy_secret_mode`` = "basic"
+        (``user:password``) or "token"; a blank secret clears the stored value.
+        """
+        raw_data = self._get_raw()
+        settings = raw_data.setdefault("settings", {})
+        for key in self._NTFY_DEFAULTS:
+            if key in ("ntfy_auth_enc", "ntfy_token_enc"):
+                continue
+            if key in cfg:
+                settings[key] = cfg[key]
+        if "ntfy_secret" in cfg:
+            mode = cfg.get("ntfy_secret_mode") or ""
+            secret = cfg["ntfy_secret"] or ""
+            if mode in ("basic", "token") and secret:
+                settings["ntfy_auth_enc"] = (
+                    f"{mode}:" + self.encrypt_password(secret))
+            else:
+                settings["ntfy_auth_enc"] = ""
+            settings["ntfy_token_enc"] = ""
+        self._save_raw(raw_data)
+
     _ALL_DOCS = ["26as_pdf", "26as_xlsx", "168_pdf", "168_xlsx", "ais_pdf", "ais_xlsx", "tis_pdf",
                  "itr_form", "itr_receipt", "itr_v", "intimation"]
 

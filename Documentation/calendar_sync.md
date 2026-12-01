@@ -1,8 +1,17 @@
-# Litigation Calendar Sync (CalDAV)
+# Litigation Calendar Sync (CalDAV + ntfy)
 
 F-45 connects the Litigation → Calendar tab to an external CalDAV calendar so
 hearings, reply deadlines and limitation dates appear on a phone or another
-computer.
+computer. An optional **ntfy** channel pushes the same deadlines as phone or
+desktop notifications and acts as a fallback when CalDAV is not set up or a
+sync fails.
+
+Two delivery channels:
+
+| Channel | What it does | Best for |
+|---|---|---|
+| CalDAV calendar | Copies open deadlines into your own calendar | Seeing the whole month, printing, sharing |
+| ntfy reminders | Push notification at 7 / 1 days before and on the day | Alerts without setting up a calendar; fallback when CalDAV fails |
 
 ## What is synced
 
@@ -53,12 +62,39 @@ Turn on **Sync automatically after a refresh** in the calendar dialog. The app
 then syncs in the background whenever the Litigation hub refreshes. Manual
 **Sync Now** always works, even with automatic sync off.
 
+## ntfy reminders (fallback)
+
+ntfy is a free push service. It is not a calendar and cannot be subscribed to
+as one; it delivers notifications, which makes it a good safety net when the
+calendar channel is unavailable.
+
+1. Install the **ntfy** app (Android, iPhone, desktop) and choose a topic name.
+2. Open **Settings → Calendar → Calendar Sync… → ntfy Reminders**.
+3. Enter the server (default `https://ntfy.sh`), the topic, and enable the
+   channel.
+4. Choose reminder lead times (7, 5, 3, 2, 1 days and the day itself) and a
+   priority.
+5. Click **Send Test Notification**, then **Save**.
+
+**Topic privacy:** anyone who knows a public topic name can read it. Use a long
+random name, or protect the topic with a login (username and password) or an
+access token on a self-hosted or ntfy Pro account.
+
+**Fallback behaviour:** when CalDAV is not connected, or an automatic sync
+fails, the app sends the reminder and a daily digest through ntfy instead. Each
+reminder is sent once per deadline and lead time; a digest is sent at most
+once a day unless nothing has changed. Cancelling the checkbox
+`Also push a digest when CalDAV sync fails` keeps ntfy for per-deadline
+reminders only.
+
 ## Privacy and safety
 
 - The app talks directly to the calendar provider you choose. No AayDocCapio
   server sits in the middle.
 - The app password is encrypted in the local vault, the same way SMTP passwords
-  are stored.
+  are stored. The ntfy login or access token is encrypted the same way.
+- ntfy notifications travel to the ntfy server you choose. Keep the default
+  public server only with a hard-to-guess topic, or use your own server.
 - Only events the app created are updated or deleted. Other events in the same
   calendar are left alone.
 - The app never deletes a whole calendar.
