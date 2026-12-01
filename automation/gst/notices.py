@@ -483,6 +483,28 @@ def _entries_by_key(meta: dict) -> dict[str, dict]:
     return out
 
 
+def _detail_dates(details: list) -> dict:
+    """First usable date per kind from a row's case-folder details.
+
+    Case-folder items carry real dates the case-task feed does not (its due
+    date is the literal "As Applicable*"). Persisting them keeps the model's
+    due-date and hearing fallbacks working on the next run without a re-fetch.
+    """
+    out: dict[str, str] = {}
+    wanted = ("reply_due_date", "payment_due_date", "due_date", "hearing_date",
+              "order_date", "period_from", "period_to")
+    for detail in details or []:
+        if not isinstance(detail, dict):
+            continue
+        for key in wanted:
+            if out.get(key):
+                continue
+            value = str(detail.get(key) or "").strip()
+            if value and value.upper() not in ("NA", "N/A", "-"):
+                out[key] = value
+    return out
+
+
 def merge_meta(old_meta: dict, rows: list[dict], files_by_key: dict,
                downloaded_at: str) -> dict:
     """Merge the portal's current rows with the previous run.
@@ -506,7 +528,8 @@ def merge_meta(old_meta: dict, rows: list[dict], files_by_key: dict,
         files = list(fresh.get("files") or (old or {}).get("files") or [])
         replies = list(fresh.get("reply_files") or (old or {}).get("reply_files") or [])
         orders = list(fresh.get("order_files") or (old or {}).get("order_files") or [])
-        details = list(fresh.get("details") or (old or {}).get("details") or [])
+        details = list(fresh.get("details") or row.get("details")
+                       or (old or {}).get("details") or [])
         case_id = distinct_id((row.get("case_id") or "").strip(),
                               (row.get("ref_id") or "").strip())
         app_def_id = distinct_id((row.get("app_def_id") or "").strip(),
@@ -542,6 +565,7 @@ def merge_meta(old_meta: dict, rows: list[dict], files_by_key: dict,
             "supp_doc_id": row.get("supp_doc_id", ""),
             "addtnl_docs": row.get("addtnl_docs") or [],
             "detail_url": row.get("detail_url", ""),
+            **_detail_dates(details),
             "details": details,
             "files": files,
             "reply_files": replies,

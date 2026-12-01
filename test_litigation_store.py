@@ -259,3 +259,49 @@ def test_link_and_hearing_record_history():
             "hearing_removed", "hearing_added", "linked"]
     finally:
         tmp.cleanup()
+
+
+def test_batch_close_writes_once_and_mirrors_gst_state():
+    tmp, store, vault = _store()
+    try:
+        uids = {f"gst:GSTLOGIN01:0{i}": True for i in range(1, 4)}
+        assert store.set_cases_closed(uids) == 3
+        overrides = store.case_close_overrides()
+        assert all(overrides[uid] for uid in uids)
+        state = vault.get_setting("gst_case_state", {})
+        assert all(state[f"GSTLOGIN01:0{i}"]["closed"] for i in (1, 2, 3))
+        # Repeating the same values changes nothing.
+        assert store.set_cases_closed(uids) == 0
+        # Reopening is the same batch path.
+        assert store.set_cases_closed(
+            {f"gst:GSTLOGIN01:0{i}": False for i in (1, 2)}) == 2
+        assert store.case_closed("gst:GSTLOGIN01:01") is False
+        assert store.case_closed("gst:GSTLOGIN01:03") is True
+    finally:
+        tmp.cleanup()
+
+
+def test_batch_close_records_one_history_entry_per_case():
+    tmp, store, _ = _store()
+    try:
+        store.set_cases_closed({"gst:GSTLOGIN01:01": True,
+                                "gst:GSTLOGIN01:02": True})
+        first = store.history("gst:GSTLOGIN01:01")
+        assert [entry["action"] for entry in first] == ["closed"]
+        assert len(store.history("gst:GSTLOGIN01:02")) == 1
+        assert store.set_cases_closed({"gst:GSTLOGIN01:01": True}) == 0
+        assert len(store.history("gst:GSTLOGIN01:01")) == 1
+    finally:
+        tmp.cleanup()
+
+
+def test_batch_replied_marks_every_document_once():
+    tmp, store, _ = _store()
+    try:
+        docs = {f"gst:GSTLOGIN01:0{i}": True for i in (1, 2, 3)}
+        assert store.set_docs_replied(docs) == 3
+        overrides = store.doc_overrides()
+        assert all(overrides[uid]["replied"] for uid in docs)
+        assert store.set_docs_replied(docs) == 0
+    finally:
+        tmp.cleanup()

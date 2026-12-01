@@ -145,9 +145,12 @@ def test_closed_and_remanded_buckets():
     closed = filter_cases(cases, kpi="closed_by_order", today=TODAY)
     remanded = filter_cases(cases, kpi="remanded", today=TODAY)
     # B-134: an order stays open; this fixture has no notice before the
-    # orders, so nothing is "closed by order" yet.
+    # orders, so nothing is "closed by order" yet. F-133: an order older than
+    # its strict 3-month appeal window with no appeal is "Urgent overdue" —
+    # still open, which is what the bucket is about.
     assert {c.ref_id for c in orders} == {"OR", "OR2"}
-    assert all(c.status == "Open" for c in orders)
+    assert all(c.case_open for c in orders)
+    assert {c.status for c in orders} == {"Urgent overdue"}
     assert closed == []
     assert [c.ref_id for c in remanded] == ["RM"]
 

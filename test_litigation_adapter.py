@@ -163,3 +163,56 @@ def test_vc_hearings_become_hearing_events():
     # A past VC is closed (held) and hidden; a future one is open + visible.
     assert past.visible is False
     assert future.visible is True
+
+
+# -- GST hearings (F-133) ---------------------------------------------------
+
+def _make_gst_root(tmp, notices):
+    client = os.path.join(tmp, "GSTLOGIN01-Sample Client")
+    base = os.path.join(client, "GST-Proceedings")
+    os.makedirs(base)
+    with open(os.path.join(base, "_meta.json"), "w", encoding="utf-8") as fh:
+        json.dump({"schema": 2, "module": "gst",
+                   "downloaded_at": "2026-11-30 10:00:00",
+                   "notices": notices}, fh)
+    return tmp
+
+
+def _gst_notice(index, hearing_date, **extra):
+    row = {"index": index, "notice_type": "DRC-01", "ref_id": f"AA{index:010d}",
+           "gstin": "00AAAAA0000A0Z0", "section": "73",
+           "issued_on": "01-Oct-2026", "due_date": "30-Nov-2026",
+           "hearing_date": hearing_date, "status": "Pending",
+           "responded": False, "is_order": False, "files": []}
+    row.update(extra)
+    return row
+
+
+def test_gst_hearing_is_a_separate_calendar_event():
+    tmp = tempfile.mkdtemp()
+    _make_gst_root(tmp, [_gst_notice(1, "05-Nov-2026")])
+    _, store = _vault_and_store(tmp)
+    assessees = [{"gst_username": "GSTLOGIN01", "name": "Sample Client"}]
+
+    _, events = collect_all(tmp, assessees, store, today=date(2026, 11, 1))
+    hearings = [e for e in events if e.kind == "hearing"]
+    assert len(hearings) == 1
+    hearing = hearings[0]
+    assert hearing.module == "gst"
+    assert hearing.date == date(2026, 11, 5)
+    assert hearing.state == "open"
+    assert hearing.visible is True
+    assert hearing.urgency == "High"          # within the week
+
+
+def test_gst_past_hearing_is_closed_not_overdue():
+    tmp = tempfile.mkdtemp()
+    _make_gst_root(tmp, [_gst_notice(1, "05-Nov-2026")])
+    _, store = _vault_and_store(tmp)
+    assessees = [{"gst_username": "GSTLOGIN01", "name": "Sample Client"}]
+
+    _, events = collect_all(tmp, assessees, store, today=date(2026, 11, 20))
+    hearing = next(e for e in events if e.kind == "hearing")
+    assert hearing.state == "closed"
+    assert hearing.visible is False           # gone from the calendar
+    assert hearing.urgency == "Medium"        # never escalated like a deadline

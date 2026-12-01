@@ -11,6 +11,11 @@ same shape the Income Tax workspace uses for ``eproc_case_state`` — so a manua
 decision survives every rescan:
 
     {"<client_key>:<index>": {"closed": bool, "updated": "DD-Mon-YYYY"}}
+
+The table's checkboxes select whole proceeding chains for the bulk Close /
+Reopen / Mark replied actions; :mod:`ui.gst_bulk_actions` owns that pure
+selection logic. "Mark replied" writes the litigation store's per-document
+override (``gst:<case id>``), the same key the hub already reads.
 """
 
 from __future__ import annotations
@@ -23,6 +28,7 @@ from PyQt6.QtCore import Qt, QTimer, QUrl
 from PyQt6.QtGui import QColor, QDesktopServices, QGuiApplication
 from PyQt6.QtWidgets import (
     QButtonGroup,
+    QCheckBox,
     QComboBox,
     QFileDialog,
     QFrame,
@@ -54,6 +60,17 @@ from ui.eproc_ui_kit import (
     _scroll_panel,
     _status_tint,
     limitation_note,
+)
+from ui.gst_bulk_actions import (
+    ACTION_CLOSE,
+    ACTION_LABELS,
+    ACTION_REOPEN,
+    ACTION_REPLIED,
+    action_enabled,
+    action_targets,
+    expand_selection,
+    selection_label,
+    summary_text,
 )
 from ui.gst_case_timeline import GstCaseTimeline
 from ui.table_sort import HeaderSorter, rank_key, text_key
@@ -109,26 +126,33 @@ _KPI_TABS = {
     "overdue_limitations": "limitations",
 }
 
-_STATUS_FILTERS = ("All", "Open", "Overdue", "Replied", "Remanded",
-                   "Under appeal", "Closed")
+_STATUS_FILTERS = ("All", "Open", "Overdue", "Urgent overdue", "Replied",
+                   "Remanded", "Under appeal", "Closed")
 
 _COLUMNS = ("Issued", "Client / GSTIN", "Type", "Description",
             "Reference / Case ID", "Due", "Amount", "Status", "Chain")
 
-# F-47: one typed key per column; the table renders source cases in this
-# order so the detail pane never drifts from the selected row.
-_GST_STATUS_RANK = ("Open", "Overdue", "Replied", "Remanded",
-                    "Under appeal", "Closed")
+# The first table column holds the bulk-selection checkbox. ``_COLUMNS`` stays
+# the nine data columns, so the CSV export, the tooltips and the status colour
+# (data column 7) keep their existing meaning.
+_CHECK_COLUMN = 0
+_TABLE_COLUMNS = ("",) + _COLUMNS
+
+# F-47: one typed key per data column, at its table index (the checkbox column
+# has no key, so it cannot be sorted). The table renders source cases in this
+# order so a checkbox and the detail pane never drift from their row.
+_GST_STATUS_RANK = ("Open", "Urgent overdue", "Overdue", "Replied",
+                    "Remanded", "Under appeal", "Closed")
 _GST_SORT_KEYS = {
-    0: lambda c: _parse_date(c.display_issued),
-    1: lambda c: text_key(f"{c.client_name or c.client_key} {c.gstin}"),
-    2: lambda c: text_key(c.notice_type or "Notice"),
-    3: lambda c: text_key(c.description),
-    4: lambda c: text_key(c.case_id or c.ref_id or c.app_def_id),
-    5: lambda c: _parse_date(c.display_due),
-    6: lambda c: amount_value(c) or None,
-    7: lambda c: rank_key(_GST_STATUS_RANK)(c.status),
-    8: lambda c: len(c.chains),
+    1: lambda c: _parse_date(c.display_issued),
+    2: lambda c: text_key(f"{c.client_name or c.client_key} {c.gstin}"),
+    3: lambda c: text_key(c.notice_type or "Notice"),
+    4: lambda c: text_key(c.description),
+    5: lambda c: text_key(c.case_id or c.ref_id or c.app_def_id),
+    6: lambda c: _parse_date(c.display_due),
+    7: lambda c: amount_value(c) or None,
+    8: lambda c: rank_key(_GST_STATUS_RANK)(c.status),
+    9: lambda c: len(c.chains),
 }
 
 _ATTACHMENT_GROUPS = (
@@ -211,6 +235,9 @@ class GstProceedingsWorkspace(QWidget):
         self._case_by_id: dict[str, GstCase] = {}
         self._row_cases: dict[int, GstCase] = {}
         self._selected_id = ""
+        # Checked rows: the single source of truth for the table's checkboxes
+        # and for every bulk action. A checked row stands for its whole chain.
+        self._selected_ids: set[str] = set()
         self._active_tab = "overview"
 
         self._kpi_filter = None
@@ -242,11 +269,20 @@ class GstProceedingsWorkspace(QWidget):
             assessees = self._assessees_provider() or []
         except Exception:
             assessees = []
-        self._cases = build_cases(root, assessees, case_state=state)
+        self._cases = build_cases(root, assessees, case_state=state,
+                                  doc_overrides=self._doc_overrides())
         self._case_by_id = {case.id: case for case in self._cases}
         self._refresh_kpis()
         self._refresh_type_filter()
         self._render_list()
+
+    def _doc_overrides(self) -> dict:
+        """Per-case replied overrides written by this workspace or the hub."""
+        try:
+            from core.litigation.store import LitigationStore
+            return LitigationStore(self._vault).doc_overrides()
+        except Exception:
+            return {}
 
     def kpi_snapshot(self) -> dict:
         """Model KPI counts for the currently loaded cases."""
@@ -267,6 +303,34 @@ class GstProceedingsWorkspace(QWidget):
 
     def selected_case_id(self) -> str:
         return self._selected_id
+
+    # -- Bulk selection (for the toolbar and for tests) -------------------
+
+    def checked_case_ids(self) -> set[str]:
+        """Row ids currently covered by the table's checkboxes."""
+        return set(self._selected_ids)
+
+    def selected_ids(self) -> set[str]:
+        """The bulk selection (alias of :meth:`checked_case_ids`)."""
+        return self.checked_case_ids()
+
+    def checked_ids_text(self) -> str:
+        """The visible checked row ids, space separated in table order."""
+        return " ".join(case.id for case in self._filtered()
+                        if case.id in self._selected_ids)
+
+    def checked_rows_text(self) -> str:
+        """A "1" / "0" per visible table row — one per checkbox."""
+        return " ".join(self._checked_state(row)
+                        for row in range(self._table.rowCount()))
+
+    def selection_label_text(self) -> str:
+        return self._bulk_label.text() if self._bulk_label is not None else ""
+
+    def _checked_state(self, row: int) -> str:
+        item = self._table.item(row, _CHECK_COLUMN)
+        return "1" if item is not None and \
+            item.checkState() == Qt.CheckState.Checked else "0"
 
     def badges_text(self) -> str:
         """The badge words shown for the selected case (for tests and tools)."""
@@ -356,21 +420,24 @@ class GstProceedingsWorkspace(QWidget):
         left_lay.setContentsMargins(0, 0, 0, 0)
         left_lay.setSpacing(6)
 
-        self._table = QTableWidget(0, len(_COLUMNS))
-        self._table.setHorizontalHeaderLabels(list(_COLUMNS))
+        self._table = QTableWidget(0, len(_TABLE_COLUMNS))
+        self._table.setHorizontalHeaderLabels(list(_TABLE_COLUMNS))
         self._table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self._table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self._table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self._table.verticalHeader().setVisible(False)
         self._table.itemSelectionChanged.connect(self._on_selection)
+        self._table.itemChanged.connect(self._on_item_changed)
         header_view = self._table.horizontalHeader()
         header_view.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        header_view.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        for column, width in ((0, 92), (1, 150), (2, 82), (4, 150),
-                              (5, 92), (6, 92), (7, 92), (8, 84)):
+        header_view.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        # Data column n lives at table column n + 1 (the checkbox leads).
+        for column, width in ((_CHECK_COLUMN, 34), (1, 92), (2, 128), (3, 82),
+                              (5, 128), (6, 80), (7, 84), (8, 84), (9, 80)):
             self._table.setColumnWidth(column, width)
         self._sorter = HeaderSorter(
             self._table, _GST_SORT_KEYS, on_change=lambda *_: self._render_list())
+        left_lay.addLayout(self._build_bulk_bar())
         left_lay.addWidget(self._table, 1)
         splitter.addWidget(left)
 
@@ -427,6 +494,41 @@ class GstProceedingsWorkspace(QWidget):
             f"background:{t.bg_panel}; border:1px solid {t.border};"
             f"border-radius:8px; padding:6px 14px; color:{t.text_primary};"
             f"font-size:11px; font-weight:600;")
+
+    def _build_bulk_bar(self) -> QHBoxLayout:
+        """Select-all, the live selection label and the three bulk actions."""
+        bar = QHBoxLayout()
+        bar.setSpacing(6)
+        self._select_all = QCheckBox("Select all")
+        self._select_all.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._select_all.setToolTip(
+            "Check every row the current filters show (whole chains)")
+        self._select_all.setStyleSheet(
+            f"QCheckBox {{ color:{_t().text_primary}; font-size:11px; }}")
+        self._select_all.clicked.connect(self._toggle_select_all)
+        bar.addWidget(self._select_all)
+        self._bulk_label = _muted("No cases selected", 10)
+        self._bulk_label.setMinimumWidth(190)
+        bar.addWidget(self._bulk_label)
+        bar.addStretch(1)
+        self._bulk_buttons: dict[str, QPushButton] = {}
+        styles = {ACTION_CLOSE: "danger", ACTION_REOPEN: "success",
+                  ACTION_REPLIED: "outline"}
+        for action in (ACTION_CLOSE, ACTION_REOPEN, ACTION_REPLIED):
+            btn = _btn(ACTION_LABELS[action], styles[action], height=28,
+                       min_width=96)
+            # Keep a disabled action readable: some themes set ``border`` and
+            # ``text_muted`` to the same value, which hides ``_btn``'s own
+            # disabled label.
+            btn.setStyleSheet(btn.styleSheet() + (
+                f"QPushButton:disabled {{ background:{_t().bg_table_alt};"
+                f"color:{_t().text_muted}; }}"))
+            btn.clicked.connect(
+                lambda _c=False, a=action: self._apply_bulk(a))
+            btn.setEnabled(False)
+            bar.addWidget(btn)
+            self._bulk_buttons[action] = btn
+        return bar
 
     # ------------------------------------------------------------------
     # KPI cards
@@ -544,10 +646,22 @@ class GstProceedingsWorkspace(QWidget):
     def _render_list(self) -> None:
         cases = self._sorter.sort(self._filtered())
         self._row_cases = {row: case for row, case in enumerate(cases)}
+        # A refresh keeps the ticked rows that still exist; a filter change may
+        # hide a ticked row but must not silently drop it.
+        self._selected_ids &= {case.id for case in self._cases}
         self._table.blockSignals(True)
         self._table.setRowCount(0)
         for row, case in enumerate(cases):
             self._table.insertRow(row)
+            box = QTableWidgetItem()
+            box.setFlags(Qt.ItemFlag.ItemIsUserCheckable
+                         | Qt.ItemFlag.ItemIsEnabled)
+            box.setCheckState(
+                Qt.CheckState.Checked if case.id in self._selected_ids
+                else Qt.CheckState.Unchecked)
+            box.setToolTip(
+                "Tick to select this case and its whole proceeding chain")
+            self._table.setItem(row, _CHECK_COLUMN, box)
             client = case.client_name or case.client_key
             if case.gstin:
                 client = f"{client}\n{case.gstin}"
@@ -567,7 +681,7 @@ class GstProceedingsWorkspace(QWidget):
                 item.setToolTip(self._cell_tooltip(case, col, str(value)))
                 if col == 7:
                     item.setForeground(self._status_color(case.status))
-                self._table.setItem(row, col, item)
+                self._table.setItem(row, col + 1, item)
         self._table.resizeRowsToContents()
         self._table.blockSignals(False)
 
@@ -578,6 +692,19 @@ class GstProceedingsWorkspace(QWidget):
         else:
             self._selected_id = ""
             self._render_detail()
+        self._update_bulk_bar()
+
+    def _refresh_bulk_selection(self) -> None:
+        """Re-sync the visible checkboxes from ``_selected_ids`` (no signals)."""
+        self._table.blockSignals(True)
+        for row, case in self._row_cases.items():
+            item = self._table.item(row, _CHECK_COLUMN)
+            if item is None:
+                continue
+            item.setCheckState(
+                Qt.CheckState.Checked if case.id in self._selected_ids
+                else Qt.CheckState.Unchecked)
+        self._table.blockSignals(False)
 
     @staticmethod
     def _cell_tooltip(case: GstCase, col: int, value: str) -> str:
@@ -613,6 +740,67 @@ class GstProceedingsWorkspace(QWidget):
         if case_id and case_id != self._selected_id:
             self._selected_id = case_id
             self._render_detail()
+
+    # -- Bulk selection ---------------------------------------------------
+
+    def _on_item_changed(self, item: QTableWidgetItem) -> None:
+        """A ticked or unticked checkbox selects/deselects its whole chain."""
+        if item is None or item.column() != _CHECK_COLUMN:
+            return
+        case = self._row_cases.get(item.row())
+        if case is None:
+            return
+        checked = item.checkState() == Qt.CheckState.Checked
+        members = expand_selection(self._cases, {case.id}) or {case.id}
+        if checked:
+            self._selected_ids |= members
+        else:
+            self._selected_ids -= members
+        self._refresh_bulk_selection()
+        self._update_bulk_bar()
+
+    def _toggle_select_all(self) -> None:
+        """Check every filtered row — or clear them when all are checked."""
+        visible = {case.id for case in self._filtered()}
+        if visible and visible <= self._selected_ids:
+            self._selected_ids -= visible
+        else:
+            self._selected_ids |= expand_selection(self._cases, visible)
+        self._refresh_bulk_selection()
+        self._update_bulk_bar()
+
+    def _update_bulk_bar(self) -> None:
+        """Recompute the button state and the label from the selection."""
+        if getattr(self, "_bulk_label", None) is None:
+            return
+        selected = self._selected_ids
+        has_selection = bool(selected)
+        self._bulk_label.setText(selection_label(self._cases, selected))
+        self._bulk_label.setVisible(has_selection)
+        buttons = getattr(self, "_bulk_buttons", None) or {}
+        for action, button in buttons.items():
+            button.setEnabled(action_enabled(self._cases, selected, action))
+            button.setVisible(bool(selected))
+        select_all = getattr(self, "_select_all", None)
+        if select_all is not None:
+            visible = {case.id for case in self._filtered()}
+            select_all.blockSignals(True)
+            select_all.setChecked(bool(visible) and visible <= selected)
+            select_all.setEnabled(bool(visible))
+            select_all.blockSignals(False)
+
+    def _apply_bulk(self, action: str) -> None:
+        """Run one bulk action over the chain-expanded, eligible rows."""
+        targets = action_targets(self._cases, self._selected_ids, action)
+        if not targets:
+            return
+        done = self._apply_cases_action(action, targets)
+        # A finished action must not leave its rows ticked: a ticked row reads
+        # as "still to do", and Reopen would immediately be armed for the
+        # cases just closed.
+        self._selected_ids = set()
+        self.refresh()
+        self._toast(summary_text(action, done) if done else "Nothing changed")
 
     def _selected_case(self) -> GstCase | None:
         return self._case_by_id.get(self._selected_id)
@@ -1165,24 +1353,63 @@ class GstProceedingsWorkspace(QWidget):
     # Actions
     # ------------------------------------------------------------------
 
-    def _set_case_closed(self, case_id: str, closed: bool) -> None:
-        """Persist a manual close/reopen, then mirror it into the hub store."""
+    def _persist_closed(self, closed_by_id: dict) -> int:
+        """Write many close/reopen decisions: one vault write, one store write.
+
+        Returns the number of cases the *store* actually changed, so a caller
+        can never report more than was written.
+        """
+        if not closed_by_id:
+            return 0
         state = self._vault.get_setting(_GST_CASE_STATE_KEY, {}) or {}
         state = dict(state) if isinstance(state, dict) else {}
-        entry = state.get(case_id)
-        entry = dict(entry) if isinstance(entry, dict) else {}
-        entry["closed"] = bool(closed)
-        entry["updated"] = date.today().strftime("%d-%b-%Y")
-        case = self._case_by_id.get(case_id)
-        if case is not None:
-            entry["ref_id"] = case.ref_id or entry.get("ref_id", "")
-        state[case_id] = entry
+        stamp = date.today().strftime("%d-%b-%Y")
+        for case_id, closed in closed_by_id.items():
+            entry = state.get(case_id)
+            entry = dict(entry) if isinstance(entry, dict) else {}
+            entry["closed"] = bool(closed)
+            entry["updated"] = stamp
+            case = self._case_by_id.get(case_id)
+            if case is not None:
+                entry["ref_id"] = case.ref_id or entry.get("ref_id", "")
+            state[case_id] = entry
         self._vault.update_setting(_GST_CASE_STATE_KEY, state)
         try:
             from core.litigation.store import LitigationStore
-            LitigationStore(self._vault).set_case_closed(f"gst:{case_id}", closed)
+            return int(LitigationStore(self._vault).set_cases_closed(
+                {f"gst:{case_id}": bool(closed)
+                 for case_id, closed in closed_by_id.items()}) or 0)
         except Exception:
-            pass
+            # The vault entry above is the workspace's own truth; if the hub
+            # store is unavailable, still report the rows just written.
+            return len(closed_by_id)
+
+    def _persist_replied(self, case_ids) -> int:
+        """Mark many notices replied in the store the hub already reads."""
+        ids = [case_id for case_id in case_ids or [] if case_id]
+        if not ids:
+            return 0
+        try:
+            from core.litigation.store import LitigationStore
+            return int(LitigationStore(self._vault).set_docs_replied(
+                {f"gst:{case_id}": True for case_id in ids}) or 0)
+        except Exception:
+            return 0
+
+    def _apply_cases_action(self, action: str, case_ids) -> int:
+        """Persist one action over many cases; returns how many changed."""
+        ids = [case_id for case_id in case_ids or [] if case_id]
+        if not ids:
+            return 0
+        if action == ACTION_REPLIED:
+            return self._persist_replied(ids)
+        closed = action == ACTION_CLOSE
+        return self._persist_closed({case_id: closed for case_id in ids})
+
+    def _set_case_closed(self, case_id: str, closed: bool) -> None:
+        """Persist a manual close/reopen, then mirror it into the hub store."""
+        self._apply_cases_action(
+            ACTION_CLOSE if closed else ACTION_REOPEN, [case_id])
         self.refresh()
         self._toast("Case closed" if closed else "Case reopened")
 

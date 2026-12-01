@@ -57,8 +57,9 @@ def _case(cid="GSTLOGIN01:01", **extra):
 
 def test_order_stays_open_even_when_portal_closed():
     with tempfile.TemporaryDirectory() as tmp:
+        # A recent order: its s.107 appeal window is still running.
         _write_meta(tmp, [_notice(1, "DRC-07", is_order=True,
-                                  status="Closed",
+                                  status="Closed", issued_on="17 Nov 2026",
                                   order_files=["order.pdf"])])
         cases = build_cases(tmp, [], today=TODAY)
     assert len(cases) == 1
@@ -269,17 +270,96 @@ def test_unparsable_period_is_info_not_a_guess():
     assert row.due_date == ""
 
 
-def test_first_appeal_three_months_plus_one():
+def test_first_appeal_is_strictly_three_months():
+    """F-133: the 1-month condonation is not counted for the overdue flag."""
     with tempfile.TemporaryDirectory() as tmp:
         _write_meta(tmp, [
-            _notice(1, "APL-04", is_order=True, order_files=["a.pdf"],
-                    section="107", issued_on="01-Feb-2026", case_id="CASE-1",
-                    details=[{"bucket": "order", "doc_type": "Appeal order"}]),
+            _notice(1, "DRC-07", is_order=True, order_files=["a.pdf"],
+                    issued_on="01-Feb-2026", case_id="CASE-1"),
         ])
         cases = build_cases(tmp, [], today=TODAY)
     row = next(r for r in cases[0].limitations if r.provision == "s.107(1)")
-    assert row.due_date == "30-May-2026"          # 3 months + 1 month
-    assert "condonation" in row.basis.lower()
+    assert row.due_date == "30-Apr-2026"          # 3 months, no condonation
+    assert "condonation" not in row.basis.lower()
+    assert cases[0].status == "Urgent overdue"    # window long gone, no appeal
+
+
+def test_order_closes_when_an_appeal_is_filed_and_appeal_is_linked():
+    """An appeal is its own portal case; orddtl.ordnum links it to its order."""
+    with tempfile.TemporaryDirectory() as tmp:
+        _write_meta(tmp, [
+            _notice(1, "Order", is_order=True, order_files=["o.pdf"],
+                    ref_id="ZD0112230106652", case_id="1652700",
+                    arn="AD010923005170U", issued_on="18 Dec 2023"),
+            _notice(2, "APPEAL", ref_id="ZD0103240075804", case_id="1967168",
+                    arn="AD010124004095Z", issued_on="24 Jan 2024",
+                    details=[{"bucket": "appeal", "doc_type": "Appeal admitted",
+                              "order_number": "ZD0112230106652",
+                              "appeal_date": "24/01/2024"}]),
+        ])
+        cases = build_cases(tmp, [], today=TODAY)
+    order = next(c for c in cases if c.is_order)
+    appeal = next(c for c in cases if c.notice_type == "APPEAL")
+    assert len({c.chain_key for c in cases}) == 1      # one chain, not two
+    assert order.has_appeal is True
+    assert order.status == "Closed"                    # closed with its appeal
+    assert appeal.linked_order is order
+    row = next(r for r in order.limitations if r.provision == "s.107(1)")
+    assert row.status == "Satisfied"
+
+
+def test_appeal_order_opens_the_second_appeal_clock():
+    with tempfile.TemporaryDirectory() as tmp:
+        _write_meta(tmp, [
+            _notice(1, "Order", is_order=True, order_files=["o.pdf"],
+                    ref_id="ZD0112230106652", case_id="1652700",
+                    issued_on="18 Dec 2023"),
+            _notice(2, "APPEAL", ref_id="ZD0103240075804", case_id="1967168",
+                    issued_on="24 Jan 2024",
+                    details=[{"bucket": "appeal",
+                              "order_number": "ZD0112230106652"}]),
+            _notice(3, "APPEAL ORDER", is_order=True, order_files=["ao.pdf"],
+                    ref_id="ZP0101250000001", case_id="1967168",
+                    issued_on="10 Jan 2025"),
+        ])
+        cases = build_cases(tmp, [], today=TODAY)
+    appeal_order = next(c for c in cases if c.ref_id == "ZP0101250000001")
+    assert appeal_order.detail_kind == "appeal-order"
+    row = next(r for r in appeal_order.limitations if r.provision == "s.112(1)")
+    assert row.due_date == "09-Apr-2025"      # 3 months from the appeal order
+    assert row.status == "Overdue"
+
+
+def test_appeal_without_its_order_stays_its_own_chain():
+    with tempfile.TemporaryDirectory() as tmp:
+        _write_meta(tmp, [
+            _notice(1, "APPEAL", ref_id="ZD0103240075804", case_id="1967168",
+                    issued_on="24 Jan 2024", due_date="",
+                    details=[{"bucket": "appeal",
+                              "order_number": "ZD0000000000000"}]),
+        ])
+        cases = build_cases(tmp, [], today=TODAY)
+    assert cases[0].status == "Open"          # an open appeal is never overdue
+    assert cases[0].limitations == []         # no order to clock against
+
+
+def test_due_date_falls_back_to_the_case_folder():
+    """The case-task feed says "As Applicable*"; the folder has the real date."""
+    with tempfile.TemporaryDirectory() as tmp:
+        _write_meta(tmp, [
+            _notice(1, "DETERMINATION OF TAX", ref_id="ZD0106230047114",
+                    case_id="", issued_on="1686853800000",
+                    due_date="As Applicable*",
+                    details=[{"bucket": "notice",
+                              "doc_type": "Intimation DRC-01A",
+                              "reply_due_date": "16/07/2023",
+                              "due_date": "16/07/2023"}]),
+        ])
+        cases = build_cases(tmp, [], today=TODAY)
+    case = cases[0]
+    assert case.display_issued == "16-Jun-2023"     # epoch ms, shown as a date
+    assert case.display_due == "16-Jul-2023"        # from the case folder
+    assert case.status == "Overdue"
 
 
 def test_second_appeal_three_months():
@@ -348,3 +428,19 @@ def test_garbage_case_state_is_tolerated():
                              case_state={"GSTLOGIN01:01": "nope"})
     assert cases[0].case_open is True
     assert cases2[0].case_open is True
+
+
+def test_merge_meta_persists_case_folder_dates():
+    """Dates from case-folder details survive into _meta.json (schema 2)."""
+    from automation.gst.notices import merge_meta
+    rows = [{"ref_id": "ZD0106230047114", "notice_type": "DETERMINATION OF TAX",
+             "issued_on": "1686853800000", "due_date": "As Applicable*",
+             "details": [{"bucket": "notice", "reply_due_date": "16/07/2023",
+                          "payment_due_date": "16/07/2023",
+                          "hearing_date": "01/09/2023"}]}]
+    meta = merge_meta({}, rows, {}, "2026-11-30 10:00:00")
+    entry = meta["notices"][0]
+    assert meta["schema"] == 2
+    assert entry["reply_due_date"] == "16/07/2023"
+    assert entry["payment_due_date"] == "16/07/2023"
+    assert entry["hearing_date"] == "01/09/2023"

@@ -16,6 +16,7 @@ from __future__ import annotations
 from datetime import date as _date
 
 from core.litigation.model import (
+    EVENT_HEARING,
     EVENT_LIMITATION,
     EVENT_REPLY,
     EVENT_STATE_CLOSED,
@@ -161,6 +162,36 @@ class GstAdapter:
                     state=state,
                     urgency="High" if (overdue or soon) else "Medium",
                     native_doc_id=case.id,
+                ))
+            # A hearing is a dated event, never a deadline: it is open while
+            # it is still ahead and closed once the date has passed, and it is
+            # never marked overdue (F-133).
+            for entry in case.history or []:
+                if getattr(entry, "kind", "") not in ("hearing", "adjournment"):
+                    continue
+                hearing_date = model._parse_date(getattr(entry, "date_text", ""))
+                if hearing_date is None:
+                    continue
+                if uc.closed:
+                    state = EVENT_STATE_CLOSED
+                elif hearing_date < current:
+                    state = EVENT_STATE_CLOSED      # held, not overdue
+                elif uc.ignored or hidden:
+                    state = EVENT_STATE_IGNORED
+                else:
+                    state = EVENT_STATE_OPEN
+                soon = state == EVENT_STATE_OPEN \
+                    and 0 <= (hearing_date - current).days <= 7
+                out.append(UnifiedEvent(
+                    eid=event_uid(uc.uid, EVENT_HEARING, entry.key),
+                    case_uid=uc.uid,
+                    module=MODULE_GST,
+                    kind=EVENT_HEARING,
+                    title=entry.title or "Personal hearing",
+                    date=hearing_date,
+                    state=state,
+                    urgency="High" if soon else "Medium",
+                    native_doc_id=entry.key,
                 ))
             for lim in case.limitations or []:
                 lim_date = model._parse_date(lim.due_date)

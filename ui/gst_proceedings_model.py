@@ -93,6 +93,10 @@ class GstCase:
     case_type_name: str = ""
     has_appeal_order: bool = False     # chain reports an appeal order
     details: list = field(default_factory=list)   # _meta.json "details" entries
+    # -- F-133: appeal <-> order linking (separate portal cases) --
+    linked_case_ref: str = ""          # order number this appeal was filed against
+    has_appeal: bool = False           # chain contains a filed appeal
+    linked_order: object = None        # the order case this appeal challenges
 
     @property
     def title(self) -> str:
@@ -115,8 +119,15 @@ class GstCase:
 
     @property
     def display_due(self) -> str:
-        """Reply due date as ``DD-Mon-YYYY``; "" for "As Applicable*"."""
-        return _display_date(self.due)
+        """Reply due date as ``DD-Mon-YYYY``; "" when there is no real date.
+
+        The portal's "As Applicable*" on case-task rows is a sentinel; the
+        real date, when it exists, comes from the case folder's details.
+        """
+        parsed = _parse_date(self.due)
+        if parsed is None:
+            parsed = _due_date_from_details(self)
+        return _fmt_date(parsed) if parsed is not None else ""
 
     @property
     def display_case_id(self) -> str:
@@ -517,7 +528,15 @@ def _derive_status(case: GstCase, today: date) -> str:
     if case.is_order:
         # B-134: an order is an open action until an appeal order exists. Its
         # own "due date" (often a payment date) must not turn it into Overdue.
-        return "Under appeal" if case.has_appeal_order else "Open"
+        if case.has_appeal_order:
+            return "Under appeal"
+        if case.has_appeal:
+            return "Closed"          # s.107 listed: the order is linked to its appeal
+        if _is_demand_order(case):
+            s107 = _appeal_clock(case, "107")
+            if s107 is not None and s107[1] < today:
+                return "Urgent overdue"   # 3 months gone, no appeal filed
+        return "Open"
     if case.responded:
         return "Replied"
     due = _due_date_of(case)
@@ -539,6 +558,7 @@ def _finish_cases(cases: list[GstCase], case_state, doc_overrides,
             case.chains = list(chain["cases"])
             case.remanded = bool(chain["remanded"])
             case.has_appeal_order = bool(chain["has_appeal_order"])
+            case.has_appeal = bool(chain["has_appeal"])
             if case.is_order:
                 # B-134: the order is an open action for the appeal decision,
                 # even when the portal calls the case closed.
@@ -568,13 +588,34 @@ def _finish_cases(cases: list[GstCase], case_state, doc_overrides,
 # Timeline
 # ---------------------------------------------------------------------------
 
+# Case-folder detail keys that hold a reply/payment due date, in the order
+# they should win. The case-task feed itself only says "As Applicable*".
+_DUE_DETAIL_KEYS = ("reply_due_date", "due_date", "payment_due_date")
+
+
+def _due_date_from_details(case: GstCase) -> date | None:
+    """Reply/payment due date recorded in the case folder, if any."""
+    for key in _DUE_DETAIL_KEYS:
+        for detail in case.details or []:
+            if isinstance(detail, dict):
+                parsed = _parse_date(detail.get(key))
+                if parsed is not None:
+                    return parsed
+    return None
+
+
 def _due_date_of(case: GstCase) -> date | None:
-    """Parsed reply/payment due date for a case (None when unset/sentinel)."""
+    """Parsed reply/payment due date for a case (None when unset/sentinel).
+
+    The portal's notice feed can say "As Applicable*" while the case folder
+    it belongs to carries the real reply/payment due date, so the folder's
+    dates are the fallback rather than a blank due date forever.
+    """
     for value in (case.due, case.reply_due_date, case.payment_due_date):
         parsed = _parse_date(value)
         if parsed is not None:
             return parsed
-    return None
+    return _due_date_from_details(case)
 
 
 def _entry_kind_from_text(text: str) -> str:
@@ -915,6 +956,42 @@ def _lim_clock_row(case: GstCase, suffix: str, title: str, provision: str,
     )
 
 
+def _within_months_date(value: date, months: int) -> date:
+    """Last day of a "within N months" period that starts on ``value``."""
+    return _within_months(value, months)
+
+
+def _is_demand_order(case: GstCase) -> bool:
+    """True for an order that carries a demand (the appealable kind).
+
+    Appeal orders, remand orders and proceeding-closure orders are not
+    demand orders; only these start the s.107 / s.112 windows.
+    """
+    text = " ".join(str(v) for v in (case.notice_type, case.case_type_name,
+                                     case.description)
+                    + tuple((d or {}).get("doc_type", "")
+                            for d in case.details or []
+                            if isinstance(d, dict))).lower()
+    if "appeal" in text or "remand" in text:
+        return False
+    if "dropped" in text or "closure" in text:
+        return False
+    return True
+
+
+def _appeal_clock(case: GstCase, which: str) -> tuple[date, date] | None:
+    """(start, deadline) of the appeal window for this record.
+
+    ``107`` — first appeal, 3 months from the date the order is
+    communicated; ``112`` — second appeal, 3 months from the appeal order.
+    Strictly 3 months: the extra condonation month is not counted (F-133).
+    """
+    start = _order_date(case)
+    if start is None:
+        return None
+    return start, _within_months_date(start, 3)
+
+
 def _limitation_rows(case: GstCase, today: date) -> list[GstLimitation]:
     """Limitation rows for one record; uncomputable rows are ``Info``."""
     rows: list[GstLimitation] = []
@@ -933,8 +1010,7 @@ def _limitation_rows(case: GstCase, today: date) -> list[GstLimitation]:
     kind = case.detail_kind or ("order" if case.is_order else "notice")
 
     # 2. Demand orders: s.73(1) / s.74(1) and s.73(10) / s.74(10).
-    is_demand = kind == "order" or (case.is_order and "107" not in numbers
-                                    and kind != "appeal-order")
+    is_demand = kind == "order"
     if is_demand:
         order_date = _order_date(case)
         period = _period_start(case)
@@ -979,31 +1055,26 @@ def _limitation_rows(case: GstCase, today: date) -> list[GstLimitation]:
             basis="No order date found, so this date is not computed.",
             source_doc=case.id, status="Info"))
 
-    # 3. First appeal — s.107(1) (3 months + 1 month condonation).
-    if kind == "appeal-order" and "112" not in numbers:
-        passed = _order_date(case)
+    # 3. First appeal — s.107(1). Strictly 3 months from the date the order
+    #    is communicated (F-133 decision: the extra 1-month condonation is not
+    #    counted, so no appeal by then makes the order "Urgent overdue").
+    #    Only demand orders are appealable; appeal orders have their own s.112
+    #    clock and closure/remand orders have no appeal window at all.
+    if kind == "order" and is_demand:
+        satisfied_107 = bool(case.has_appeal)
+        passed = _appeal_clock(case, "107")
         if passed is not None:
-            three_months = _within_months(passed, 3)
-            due = _add_months(three_months, 1)
             rows.append(_lim_clock_row(
                 case, "107-1",
                 "Appeal to the appellate authority",
                 "s.107(1)",
-                passed, due, current,
-                f"3 months from {_fmt_date(passed)} (the date of "
-                f"communication), ending {_fmt_date(three_months)}, plus "
-                f"1 month condonation (up to {_fmt_date(due)}). Computed and "
-                f"must be verified."))
-        else:
-            rows.append(GstLimitation(
-                key=f"{case.id}:limitation:107-1",
-                title="Appeal to the appellate authority",
-                provision="s.107(1)",
-                basis="No communication date found, so this date is not computed.",
-                source_doc=case.id, status="Info"))
+                passed[0], passed[1], current,
+                f"3 months from {_fmt_date(passed[0])}, the date of the "
+                f"order (up to {_fmt_date(passed[1])}). Computed and must be "
+                f"verified.", satisfied=satisfied_107))
 
     # 4. Second appeal — s.112(1) (3 months from the appeal order).
-    if kind == "appeal-order" and "112" in numbers:
+    if kind == "appeal-order":
         passed = _order_date(case)
         if passed is not None:
             due = _within_months(passed, 3)
@@ -1200,7 +1271,8 @@ class GstTimelineEntry:
                         # | hearing | adjournment | manual
     title: str
     date_text: str = ""  # DD-Mon-YYYY or ""
-    status: str = ""     # Open / Replied / Closed / Under appeal / Remanded
+    status: str = ""     # Open / Replied / Overdue / Urgent overdue /
+                         # Under appeal / Remanded / Closed
     files: list = field(default_factory=list)   # paths relative to case.root
     parent: str = ""     # case.id this entry answers / follows
     source: str = "portal"                      # "portal" | "manual"
@@ -1275,6 +1347,73 @@ def _cnreg_chain_key(case: GstCase) -> str:
     return f"cnreg|{case.client_key}|{gstin}" if gstin else f"cnreg|{case.client_key}"
 
 
+def _is_appeal_case(case: GstCase) -> bool:
+    """True for the filed appeal itself (not the order it produces)."""
+    if case.is_order:
+        return False
+    text = " ".join((case.notice_type, case.case_tpe_cd,
+                     case.case_type_name)).upper()
+    return "APPEL" in text or "APPEAL" in text
+
+
+def _appealed_order_ref(case: GstCase) -> str:
+    """The order number an appeal was filed against, from its own details."""
+    for key in ("appealed_order", "order_number", "reference_no"):
+        for detail in case.details or []:
+            if isinstance(detail, dict):
+                value = _clean_key(detail.get(key))
+                if value:
+                    return value
+    return ""
+
+
+def link_appeals(cases: list[GstCase]) -> dict[str, str]:
+    """Attach filed appeals to the order cases they challenge.
+
+    An appeal is a separate portal case (its own caseId *and* ARN); the only
+    link to the case it challenges is the appealed order number
+    (``orddtl.ordnum``), which equals the order row's reference.  Returns
+    ``{appeal chain key: order chain key}`` — whole chains, so every row of a
+    multi-row appeal case moves together — and records the link on the appeal
+    rows.  Appeals whose order is not in this download are left alone.
+    """
+    by_ref: dict[str, GstCase] = {}
+    for case in cases or []:
+        ref = _clean_key(case.ref_id)
+        if ref:
+            by_ref.setdefault(ref, case)
+
+    links: dict[str, str] = {}
+    for case in cases or []:
+        if not _is_appeal_case(case):
+            continue
+        target = _appealed_order_ref(case)
+        linked = by_ref.get(target)
+        if linked is None or linked is case:
+            continue
+        appeal_key = case_chain_key(case)
+        order_key = case_chain_key(linked)
+        if not appeal_key or appeal_key == order_key:
+            continue
+        case.linked_case_ref = target
+        case.linked_order = linked
+        links[appeal_key] = order_key
+    return links
+
+
+def _resolve_chain_aliases(cases: list[GstCase]) -> dict[str, str]:
+    """Transitive chain-key aliases (appeal order -> appeal -> order)."""
+    aliases: dict[str, str] = {}
+    for source, target in link_appeals(cases).items():
+        seen = {source}
+        while target in aliases and target not in seen:
+            seen.add(target)
+            target = aliases[target]
+        if target != source:
+            aliases[source] = target
+    return aliases
+
+
 def case_chain_key(case: GstCase) -> str:
     """Group key for a proceeding chain. Never returns ''.
 
@@ -1282,6 +1421,8 @@ def case_chain_key(case: GstCase) -> str:
     portal case id, the application definition id (the stable join key), then
     the reference scoped to the client (a reference is only unique within one
     client), then the notice type + issue date, then the row's own id.
+    Appeal rows are folded into their order's chain by :func:`build_chains`,
+    not here, so this stays a pure per-row key.
     """
     cnreg = _cnreg_chain_key(case)
     if cnreg:
@@ -1349,22 +1490,38 @@ def _chain_closed(cases: list[GstCase]) -> tuple[bool, bool]:
 
 
 def _has_appeal_order(cases: list[GstCase]) -> bool:
+    """True when the chain carries an appeal *order*.
+
+    A filed appeal that is still pending is not an appeal order (F-133), so
+    only order rows and order-typed details count.
+    """
     for case in cases:
-        if case.is_order and "appeal" in (case.notice_type or "").lower():
+        if case.is_order and _is_appeal_order(case):
             return True
         for detail in case.details or []:
             text = " ".join(str(detail.get(key) or "") for key in
-                            ("doc_type", "order_type")).lower()
-            if "appeal" in text:
+                            ("doc_type", "order_type", "bucket")).lower()
+            if "appeal" in text and "order" in text:
                 return True
     return False
 
 
+def _is_appeal_order(case: GstCase) -> bool:
+    """True for the order an appeal produces (not a demand order)."""
+    return "appeal" in " ".join((case.notice_type, case.case_type_name)).lower()
+
+
 def build_chains(cases: list[GstCase]) -> list[dict]:
-    """One dict per proceeding chain, biggest/newest chain first."""
+    """One dict per proceeding chain, biggest/newest chain first.
+
+    A filed appeal is a separate portal case; :func:`_resolve_chain_aliases`
+    folds it (and its own order) into the chain of the order it challenges.
+    """
+    aliases = _resolve_chain_aliases(cases or [])
     buckets: dict[str, list[GstCase]] = {}
     for case in cases or []:
-        buckets.setdefault(case_chain_key(case), []).append(case)
+        key = case_chain_key(case)
+        buckets.setdefault(aliases.get(key, key), []).append(case)
     chains: list[dict] = []
     for key, rows in buckets.items():
         rows = sorted(rows, key=lambda c: (_sort_date(c.issued), c.id),
@@ -1379,6 +1536,7 @@ def build_chains(cases: list[GstCase]) -> list[dict]:
             "portal_closed": closed,
             "remanded": remanded,
             "has_appeal_order": _has_appeal_order(rows),
+            "has_appeal": any(_is_appeal_case(row) for row in rows),
         })
     chains.sort(key=lambda c: (_sort_date(c["latest"].issued),
                                c["client"].lower()), reverse=True)
