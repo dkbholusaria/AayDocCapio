@@ -16,11 +16,49 @@ from PyQt6.QtCore import Qt, QObject, pyqtSignal
 from PyQt6.QtGui import QColor
 
 from ui._theme import _t
+from ui.table_sort import HeaderSorter, text_key
 from ui.helpers import _lbl, _btn
 from core.litigation.model import case_uid
 from automation.itat_case_status import BENCH_OPTIONS, TYPE_OPTIONS, fetch_itat_case_status
 
 _COLS = ("Appeal No", "Bench", "Type", "Year", "Parties", "Status", "State", "Next Hearing", "Last Fetched")
+
+
+def _row_key(*fields):
+    def key(case):
+        for field in fields:
+            value = case.get(field)
+            if str(value or "").strip():
+                return text_key(value)
+        return ""
+    return key
+
+
+def _date_field_key(field):
+    def key(case):
+        text = str(case.get(field) or "").strip()
+        for fmt in ("%d-%b-%Y", "%d-%b-%Y %H:%M", "%d %b %Y", "%d/%m/%Y",
+                    "%Y-%m-%d", "%Y-%m-%d %H:%M:%S"):
+            try:
+                return datetime.strptime(text[:len(fmt) + 4].strip(), fmt).date()
+            except ValueError:
+                continue
+        return None
+    return key
+
+
+_SORT_KEYS = {
+    0: _row_key("appeal_number", "appeal_number_raw"),
+    1: _row_key("bench_label", "bench"),
+    2: _row_key("appeal_type_label", "appeal_type"),
+    3: _row_key("year"),
+    4: _row_key("parties_raw", "parties", "client_name"),
+    5: _row_key("case_status", "status"),
+    6: None,      # bound to the store in _build
+    7: _date_field_key("next_hearing"),
+    8: _date_field_key("last_fetched"),
+}
+
 
 
 def _now_label() -> str:
@@ -166,6 +204,12 @@ class ITATCasesView(QWidget):
         for i, w in enumerate([170, 110, 140, 70, 280, 120, 80, 120, 140]):
             self.table.setColumnWidth(i, w)
         hdrv.setStretchLastSection(True)
+        # F-47: sortable headers; the store order stays until a header click.
+        keys = dict(_SORT_KEYS)
+        keys[6] = lambda case: 1 if self._store.case_closed(
+            case_uid("itat", case.get("id"))) else 0
+        self._sorter = HeaderSorter(
+            self.table, keys, on_change=self._on_sort_changed)
         self.table.itemSelectionChanged.connect(self._sync_state_button)
         outer.addWidget(self.table, 1)
 
@@ -189,8 +233,16 @@ class ITATCasesView(QWidget):
         self._render()
         self._sync_state_button()
 
+    def _on_sort_changed(self, *_):
+        self._render()
+        self._sync_state_button()
+
     def _render(self):
         t = _t()
+        selected = self._selected_case()
+        selected_id = selected.get("id") if selected else None
+        if self._sorter.state.active:
+            self._rows = self._sorter.sort(self._rows)
         self.table.setRowCount(len(self._rows))
         for r, case in enumerate(self._rows):
             closed = self._store.case_closed(case_uid("itat", case["id"]))
@@ -214,6 +266,13 @@ class ITATCasesView(QWidget):
                     item.setText("—")
                     item.setForeground(QColor(t.text_muted))
                 self.table.setItem(r, c, item)
+        if selected_id is not None:
+            for r, case in enumerate(self._rows):
+                if case.get("id") == selected_id:
+                    self.table.blockSignals(True)
+                    self.table.selectRow(r)
+                    self.table.blockSignals(False)
+                    break
         self.table.resizeRowsToContents()
 
     def _selected_case(self):

@@ -17,6 +17,13 @@ All notable changes to AayDocCapio are documented here.
 - **Optional password protection** — off by default; the password is never saved
 - **Backup guide** in `Documentation/BACKUP_RESTORE.md` and the format in `Documentation/data_dictionary.md`
 
+#### Sortable column headers, Litigation dashboard first (F-47, #47)
+- **Click any column header to sort** — click again to reverse it, and the arrow shows the active column and direction
+- **The Litigation dashboard sorts first** — by Module, Client, Type, Issued, Reply due, Status, Urgency or Case, with the side pane following the selected case
+- **Sorting never separates a row from its widgets** — tick boxes, buttons and inline editors stay with their client because the records are sorted and the rows rebuilt, and the chosen sort survives filtering and search
+- **Also covered** — GSTAT and ITAT cases, litigation matters fees, GST proceedings, challan viewer, log history, the main clients table, Home downloads, the client picker and Download TDS challans; the remaining dialog tables are being completed
+- **Live progress tables stay unsorted** — batch, challan-generation and return-status progress rows are job slots filled by position, so reordering would detach a status update from its job
+
 #### GST e-Proceedings and Litigation catch up with Income Tax (B-40, #40)
 - **GST cases now behave like Income Tax cases** — related notices, orders and appeals are grouped into one proceeding, with an open/closed lifecycle you control
 - **Close or reopen a GST case** — your choice is remembered across refreshes and app restarts; a closed case shows a CASE CLOSED badge, a reopened one says so

@@ -22,11 +22,89 @@ from PyQt6.QtCore import QObject, pyqtSignal
 from PyQt6.QtGui import QColor
 
 from ui._theme import _t
+from ui.table_sort import HeaderSorter, text_key
 from ui.helpers import _lbl, _btn
 from core.litigation.model import case_uid
 
+
+def _litigation_date(value) -> str:
+    """Normalise a hearing / fetch date to ``DD-Mon-YYYY`` for sorting.
+
+    The portal sends ``14-Dec-2026``; the scheduler stamps
+    ``DD-Mon-YYYY HH:MM``. Anything else is returned as-is and sorts last
+    when it cannot be read as a date.
+    """
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    for fmt in ("%d-%b-%Y", "%d-%b-%Y %H:%M", "%d %b %Y", "%d/%m/%Y",
+                "%Y-%m-%d", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.strptime(text[:len(fmt) + 4].strip(), fmt).strftime(
+                "%d-%b-%Y")
+        except ValueError:
+            continue
+    return text
+
+
+def _date_field_key(field):
+    """Sort key for a ``DD-Mon-YYYY`` string field on a store row."""
+    def key(case):
+        text = _litigation_date(case.get(field))
+        try:
+            return datetime.strptime(text, "%d-%b-%Y").date()
+        except ValueError:
+            return None
+    return key
+
+
 _COLS = ("Case / Filing No", "Bench", "Type", "Year", "Name", "Court",
          "Status", "State", "Next Hearing", "Last Fetched")
+
+
+def _row_key(*fields, first_only=False):
+    """Case-folded text of the first non-empty field on a store row."""
+    def key(case):
+        for field in (fields[:1] if first_only else fields):
+            value = case.get(field)
+            if str(value or "").strip():
+                return text_key(value)
+        return ""
+    return key
+
+
+def _date_field_key(field):
+    """Sort key for a ``DD-Mon-YYYY`` string field on a store row."""
+    def key(case):
+        text = _litigation_date(case.get(field))
+        try:
+            return datetime.strptime(text, "%d-%b-%Y").date()
+        except ValueError:
+            return None
+    return key
+
+
+def _state_key(store, uid_case, closed_label="Closed", open_label="Open"):
+    """Open/Closed column, read from the store's per-case flag."""
+    def key(case):
+        closed = store.case_closed(uid_case(case))
+        return 1 if closed else 0
+    return key
+
+
+_SORT_KEYS = {
+    0: _row_key("filing_no", "search_value"),
+    1: _row_key("bench_label", "bench"),
+    2: _row_key("case_type_label", "case_type"),
+    3: _row_key("year"),
+    4: _row_key("name", "client_name"),
+    5: _row_key("court"),
+    6: _row_key("case_status", "status"),
+    7: None,      # bound to the store in _build
+    8: _date_field_key("next_hearing"),
+    9: _date_field_key("last_fetched"),
+}
+
 
 # Fallback search-dialog options if automation.gstat_case_status is not
 # importable; the dialog prefers that module's LOCATION_OPTIONS /
@@ -259,6 +337,12 @@ class GSTATCasesView(QWidget):
             self.table.setColumnWidth(i, w)
         hdrv.setStretchLastSection(True)
         self.table.itemSelectionChanged.connect(self._sync_state_button)
+        # F-47: sortable headers; the store order stays until a header click.
+        keys = dict(_SORT_KEYS)
+        keys[7] = lambda case: 1 if self._store.case_closed(
+            case_uid("gstat", case.get("id"))) else 0
+        self._sorter = HeaderSorter(
+            self.table, keys, on_change=self._on_sort_changed)
         outer.addWidget(self.table, 1)
 
         self.status_lbl = _lbl("", 10, color=t.text_muted)
@@ -281,8 +365,21 @@ class GSTATCasesView(QWidget):
         self._render()
         self._sync_state_button()
 
+    def _sort_rows(self, rows):
+        """Apply the chosen header sort to the working rows."""
+        if not getattr(self, "_sorter", None) or not self._sorter.state.active:
+            return list(rows)
+        return self._sorter.sort(rows)
+
+    def _on_sort_changed(self, *_):
+        self._render()
+        self._sync_state_button()
+
     def _render(self):
         t = _t()
+        selected = self._selected_case()
+        selected_id = selected.get("id") if selected else None
+        self._rows = self._sort_rows(self._rows)
         self.table.setRowCount(len(self._rows))
         for r, case in enumerate(self._rows):
             closed = self._store.case_closed(case_uid("gstat", case["id"]))
@@ -307,6 +404,13 @@ class GSTATCasesView(QWidget):
                     item.setText("—")
                     item.setForeground(QColor(t.text_muted))
                 self.table.setItem(r, c, item)
+        if selected_id is not None:
+            for r, case in enumerate(self._rows):
+                if case.get("id") == selected_id:
+                    self.table.blockSignals(True)
+                    self.table.selectRow(r)
+                    self.table.blockSignals(False)
+                    break
         self.table.resizeRowsToContents()
 
     def _selected_case(self):

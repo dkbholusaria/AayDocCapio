@@ -138,6 +138,10 @@ class ShortcutEditorDialog(QDialog):
         self.table.setRowCount(0)
         self._row_by_action.clear()
         current_group = None
+        # F-47 exception: this table is grouped by action group with a
+        # full-width header row per group, and editing works from the row
+        # index. A flat column sort would tear the group headers away from
+        # their actions, so this one list stays in its fixed grouped order.
         for action in sc.ACTIONS:
             if action.group != current_group:
                 current_group = action.group

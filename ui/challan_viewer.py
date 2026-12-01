@@ -9,6 +9,8 @@ them without running a download or generation again. This dialog lists those
 files, filters them by client / status / year, and opens the file or its
 folder. It never logs in to the portal and never changes anything on disk.
 """
+from datetime import datetime
+
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QColor, QFont
 from PyQt6.QtWidgets import (
@@ -32,8 +34,27 @@ from automation.challan_index import (
 from config import _open_path
 from themes import MONO_FONT_NAME as _MONO_FONT
 from ui._theme import _t
+from ui.table_sort import HeaderSorter, text_key
 from ui.helpers import _btn, _lbl
 from vault import identify_type
+
+
+def _saved_date(stamp):
+    try:
+        return datetime.fromtimestamp(float(stamp)).date()
+    except (TypeError, ValueError, OSError):
+        return None
+
+
+_CHALLAN_SORT_KEYS = {
+    0: lambda r: text_key(f"{r['client_id']} {r['client_label']} {r['client_name']}"),
+    1: lambda r: text_key(r["year"]),
+    2: lambda r: text_key(r["status"]),
+    3: lambda r: text_key(f"{r['doc_type']} {r['payment_type']}"),
+    4: lambda r: text_key(r["filename"]),
+    5: lambda r: _saved_date(r["mtime"]),
+    6: lambda r: float(r["size"] or 0),
+}
 
 
 class ViewChallansDialog(QDialog):
@@ -145,6 +166,10 @@ class ViewChallansDialog(QDialog):
         header.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
         self._table.doubleClicked.connect(lambda _idx: self._open_file())
         self._table.itemSelectionChanged.connect(self._update_actions)
+        # F-47: sortable headers; the scan order stays until a click.
+        self._sorter = HeaderSorter(
+            self._table, _CHALLAN_SORT_KEYS,
+            on_change=lambda *_: self._apply_filters())
         outer.addWidget(self._table, 1)
 
         self._empty = QLabel("")
@@ -260,7 +285,9 @@ class ViewChallansDialog(QDialog):
 
     def _apply_filters(self) -> None:
         t = _t()
-        rows = self._filtered_records()
+        selected = self._selected_record()
+        selected_path = selected["path"] if selected else None
+        rows = self._sorter.sort(self._filtered_records())
         self._row_records = rows
 
         self._table.setRowCount(len(rows))
@@ -298,6 +325,14 @@ class ViewChallansDialog(QDialog):
                     item.setForeground(QColor(color))
                 self._table.setItem(row, col, item)
             self._table.setRowHeight(row, 30)
+
+        if selected_path:
+            for row, rec in enumerate(rows):
+                if rec["path"] == selected_path:
+                    self._table.blockSignals(True)
+                    self._table.selectRow(row)
+                    self._table.blockSignals(False)
+                    break
 
         self._table.setVisible(bool(rows))
         self._empty.setVisible(not rows)

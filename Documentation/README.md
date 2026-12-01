@@ -75,6 +75,7 @@ ui/
   _theme.py              — Shared active-theme state (avoids circular imports)
   helpers.py             — Widget factory helpers (_btn, _lbl, _shadow, _status_style)
   widgets.py             — StyledComboBox and delegates
+  table_sort.py          — Shared data-level column sorter for tables
   dialogs.py             — ManageYearsDialog, BatchProgressDialog
 automation/
   browser.py             — Playwright browser launch / auth helpers
@@ -90,6 +91,12 @@ scripts/
 resources/               — Icons, checkmark image
 assessment_years.json    — AY/TY list (editable via Settings → Manage Years)
 ```
+
+New tables must sort with `ui/table_sort.py`. Do not call
+`QTableWidget.setSortingEnabled` when cells contain widgets (checkboxes,
+buttons, inline editors): Qt moves the cell items but leaves the widgets
+behind, detaching a tick box from its row. Sort the source records and rebuild
+the rows instead.
 
 ---
 

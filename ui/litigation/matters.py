@@ -6,6 +6,8 @@ fee/billing/reimbursement ledger on the right, with running totals.
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QTableWidget, QTableWidgetItem,
     QAbstractItemView, QComboBox, QLineEdit, QTextEdit, QDialog,
@@ -16,12 +18,35 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QColor
 
 from ui._theme import _t
+from ui.table_sort import HeaderSorter, text_key
 from ui.helpers import _lbl, _btn
 from core.litigation.model import (
     FEE_KINDS, FEE_KIND_LABELS, FEE_STATUSES, FEE_STATUS_LABELS, matter_totals,
 )
 
 _FEE_COLS = ("Kind", "Label", "Amount (₹)", "Status", "Date", "Note")
+
+
+def _fee_date(value):
+    """Fee dates are stored as ``DD-Mon-YYYY``; blanks sort last."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        return datetime.strptime(text, "%d-%b-%Y").date()
+    except ValueError:
+        return None
+
+
+_FEE_SORT_KEYS = {
+    0: lambda f: text_key(FEE_KIND_LABELS.get(f.kind, f.kind)),
+    1: lambda f: text_key(f.label),
+    2: lambda f: float(f.amount or 0),
+    3: lambda f: text_key(FEE_STATUS_LABELS.get(f.status, f.status)),
+    4: lambda f: _fee_date(f.date),
+    5: lambda f: text_key(f.note),
+}
+
 
 
 class LitigationMatters(QWidget):
@@ -111,6 +136,9 @@ class LitigationMatters(QWidget):
             QAbstractItemView.SelectionBehavior.SelectRows)
         self._fee_table.horizontalHeader().setStretchLastSection(True)
         self._fee_table.setStyleSheet(self._table_qss(t))
+        # F-47: sortable fee ledger; insertion order stays until a click.
+        self._fee_sorter = HeaderSorter(
+            self._fee_table, _FEE_SORT_KEYS, on_change=lambda *_: self._render_fees())
         right.addWidget(self._fee_table, 1)
 
         fee_bar = QHBoxLayout()
@@ -192,9 +220,14 @@ class LitigationMatters(QWidget):
 
     def _render_fees(self):
         t = _t()
+        selected = self._fee_table.currentRow()
+        selected_id = ""
+        if 0 <= selected < len(getattr(self, "_fee_rows", [])):
+            selected_id = self._fee_rows[selected].id
         fees = self._store.fees(self._current_matter.id)
-        self._fee_table.setRowCount(len(fees))
-        for row, f in enumerate(fees):
+        self._fee_rows = self._fee_sorter.sort(fees)
+        self._fee_table.setRowCount(len(self._fee_rows))
+        for row, f in enumerate(self._fee_rows):
             values = (
                 FEE_KIND_LABELS.get(f.kind, f.kind),
                 f.label,
@@ -210,6 +243,13 @@ class LitigationMatters(QWidget):
                     item.setTextAlignment(Qt.AlignmentFlag.AlignRight
                                           | Qt.AlignmentFlag.AlignVCenter)
                 self._fee_table.setItem(row, col, item)
+        if selected_id:
+            for row, fee in enumerate(self._fee_rows):
+                if fee.id == selected_id:
+                    self._fee_table.blockSignals(True)
+                    self._fee_table.selectRow(row)
+                    self._fee_table.blockSignals(False)
+                    break
         self._fee_table.resizeColumnsToContents()
         totals = matter_totals(fees)
         self._set_fee_exposure(totals)
@@ -313,7 +353,8 @@ class LitigationMatters(QWidget):
         row = self._fee_table.currentRow()
         if row < 0 or self._current_matter is None:
             return
-        fees = self._store.fees(self._current_matter.id)
+        fees = getattr(self, "_fee_rows", []) or self._store.fees(
+            self._current_matter.id)
         if 0 <= row < len(fees):
             self._store.delete_fee(fees[row].id)
             self._h.on_changed()
