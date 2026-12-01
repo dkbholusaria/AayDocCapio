@@ -29,9 +29,12 @@ def _gst_case(case_id, **extra):
     return GstCase(**values)
 
 
-def test_gst_keys_cover_every_column():
-    from ui.gst_proceedings import _COLUMNS, _GST_SORT_KEYS
-    assert set(_GST_SORT_KEYS) == set(range(len(_COLUMNS)))
+def test_gst_keys_cover_every_data_column():
+    """The checkbox column (0) is not sortable; every data column is."""
+    from ui.gst_proceedings import _CHECK_COLUMN, _COLUMNS, _GST_SORT_KEYS
+    assert _CHECK_COLUMN == 0
+    assert set(_GST_SORT_KEYS) == set(range(1, len(_COLUMNS) + 1))
+    assert 0 not in _GST_SORT_KEYS
 
 
 def test_gst_issued_and_due_sort_as_dates():
@@ -41,8 +44,8 @@ def test_gst_issued_and_due_sort_as_dates():
         _gst_case("b", issued="17-Nov-2025", due="17-Nov-2025"),
         _gst_case("c", issued="01-Oct-2026", due="As Applicable*"),
     ]
-    assert [c.id for c in sort_rows(cases, _GST_SORT_KEYS, 0, ASC)] == ["b", "c", "a"]
-    assert [c.id for c in sort_rows(cases, _GST_SORT_KEYS, 5, ASC)] == ["b", "a", "c"]
+    assert [c.id for c in sort_rows(cases, _GST_SORT_KEYS, 1, ASC)] == ["b", "c", "a"]
+    assert [c.id for c in sort_rows(cases, _GST_SORT_KEYS, 6, ASC)] == ["b", "a", "c"]
 
 
 def test_gst_amount_sorts_numerically():
@@ -52,7 +55,7 @@ def test_gst_amount_sorts_numerically():
         _gst_case("b", amount="75"),
         _gst_case("c", amount="NA"),
     ]
-    assert [c.id for c in sort_rows(cases, _GST_SORT_KEYS, 6, ASC)] == ["b", "a", "c"]
+    assert [c.id for c in sort_rows(cases, _GST_SORT_KEYS, 7, ASC)] == ["b", "a", "c"]
 
 
 def test_gst_status_uses_lifecycle_order():
@@ -62,7 +65,7 @@ def test_gst_status_uses_lifecycle_order():
         _gst_case("open", status="Open"),
         _gst_case("replied", status="Replied"),
     ]
-    assert [c.id for c in sort_rows(cases, _GST_SORT_KEYS, 7, ASC)] == [
+    assert [c.id for c in sort_rows(cases, _GST_SORT_KEYS, 8, ASC)] == [
         "open", "replied", "closed"]
 
 

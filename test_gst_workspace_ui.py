@@ -713,3 +713,20 @@ def test_open_litigation_case_gst_branch_selects_the_case(monkeypatch):
     assert seen["tab"] == app_mod._GST_TAB_PROCEEDINGS
     assert seen["refresh"] is True
     assert seen["case"] == "GSTLOGIN01:02"
+
+
+def test_sorting_moves_a_tick_with_its_case(app):
+    """F-47 x F-133: sorting rebuilds rows, so the tick must follow the case."""
+    _, _, ws = _workspace(app, _two_chains())
+    _tick(ws, _row_of(ws, "GSTLOGIN01:03"))
+    assert ws.checked_case_ids() == {"GSTLOGIN01:03"}
+
+    ws._sorter.state.column = 1          # Issued
+    ws._sorter.state.order = Qt.SortOrder.AscendingOrder
+    ws._render_list()
+
+    assert ws.checked_case_ids() == {"GSTLOGIN01:03"}
+    assert ws._table.item(_row_of(ws, "GSTLOGIN01:03"), CHECK_COLUMN) \
+        .checkState() == Qt.CheckState.Checked
+    # The checkbox column itself is not sortable.
+    assert 0 not in ws._sorter._keys
