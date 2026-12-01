@@ -1151,8 +1151,13 @@ def build_cases(root: str, assessees: list[dict],
                 doc.kind in ("notice", "penalty")
                 and doc.status in ("Open", "Overdue")
                 for doc in case.docs)
-            portal_closed = (not _case_open_from_meta(meta)) or has_order
-            case_open = (not portal_closed) or pending_appeal or open_notices
+            portal_closed = not _case_open_from_meta(meta)
+            # An order (including an appeal-order or remand) is kept open for
+            # the appeal decision, even when the portal says the case is
+            # closed and no appeal has been recorded.  The case therefore only
+            # closes on a manual close or when no order exists.
+            case_open = ((not portal_closed) or has_order
+                         or pending_appeal or open_notices)
             # A manual case_state entry is the final word.
             if isinstance(override, dict) and "closed" in override:
                 case_open = not bool(override.get("closed"))
@@ -1411,6 +1416,30 @@ def _pending_appeal_against(case: Case, doc_id: str) -> bool:
                for appeal in case.appeals)
 
 
+def _closed_by_order_count(case: Case) -> int:
+    """Documents in ``case`` that count towards the ``closed_by_order`` KPI.
+
+    A notice/penalty closed by a later order counts unless a Pending /
+    Window-open appeal is filed against it.  An ``appeal-order`` counts when
+    no further appeal is pending against it and its own status is not a
+    pending state.  Manual closed cases are handled by ``derive_status``
+    (every doc becomes ``Closed``), so they count too.
+    """
+
+    count = 0
+    for doc in case.docs:
+        if doc.kind in ("notice", "penalty") and doc.status == "Closed":
+            if not _pending_appeal_against(case, doc.id):
+                count += 1
+        elif doc.kind == "appeal-order":
+            if _pending_appeal_against(case, doc.id):
+                continue
+            if doc.status in _PENDING_DOC_STATUSES:
+                continue
+            count += 1
+    return count
+
+
 def _deadline_days(doc: Doc, today: date) -> int | None:
     """Days from ``today`` to the reply deadline; ``None`` when undated."""
 
@@ -1490,16 +1519,7 @@ def kpis(cases: list[Case], today: date | None = None) -> dict:
         if case.remanded:
             remanded += 1
 
-        for doc in case.docs:
-            if doc.kind in ("notice", "penalty") and doc.status == "Closed":
-                if not _pending_appeal_against(case, doc.id):
-                    closed_by_order += 1
-            elif doc.kind == "appeal-order":
-                if _pending_appeal_against(case, doc.id):
-                    continue
-                if doc.status in _PENDING_DOC_STATUSES:
-                    continue
-                closed_by_order += 1
+        closed_by_order += _closed_by_order_count(case)
 
     overdue = 0
     for case in cases:

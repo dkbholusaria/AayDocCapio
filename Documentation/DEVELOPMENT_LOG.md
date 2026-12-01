@@ -1211,3 +1211,32 @@ Presentation only — no automation, storage-schema or portal-flow change.
 - Sample data in the mockup and tests uses only allowlisted placeholders.
 - Existing KPI filters, case selection, `goto_case()`, open-file/open-folder
   and auto-fetch flows are unchanged.
+
+## B-134 — Notice → order lifecycle: close related notices, keep the order open (2026-11-30)
+
+Issue: #134. Plan: `PlansofThisProject/B-134_notice_order_cascade.md`.
+Base: merged B-40 GST lifecycle (`2cccd05`).
+
+- **GST** — an order no longer marks itself `Closed`. Its chain's notices and
+  replies, dated on or before the order, close; the order stays `Open` even
+  when the portal says the case is closed. The case stays in the open list
+  until a manual close or a later stage.
+- **GST linking** — registration-cancellation rows (`CNREG`) use the shared
+  ARN in the attachment filenames when there is no shared `case_id`; ordinary
+  rows keep the real case id. Generic form codes are not used as a chain key.
+- **GST dates** — epoch-second/millisecond case-task dates are parsed (IST
+  calendar day) so old `_meta.json` rows compare and display correctly.
+- **GST ingest** — a `caseId` on a notices API row is preserved as `case_id`;
+  `merge_meta` continues to avoid the old reference-as-case-id fallback.
+- **Income Tax** — a proceeding containing an order/appeal-order/remand stays
+  open when the portal reports it closed. Notices already closed by the later
+  order stay closed; the order keeps its `Appeal window` /
+  `Limitation expired` label. Manual close still wins. The "Closed by Order"
+  KPI filter now counts the notices closed by the order, not the open order.
+- Tests: `test_gst_notice_order_lifecycle.py`, `test_eproc_order_lifecycle.py`
+  (synthetic only), plus updates to the B-40 lifecycle/KPI tests.
+- Verification: 104 GST tests, 70 Income Tax/litigation/no-real-data tests and
+  398 non-Qt tests passed; the only collection failures are the pre-existing
+  PyQt6-missing UI tests in this environment. A local synthetic run confirmed
+  five GST orders reopening with five related notices closing, and five IT
+  order proceedings staying open.

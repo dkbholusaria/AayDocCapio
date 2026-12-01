@@ -141,10 +141,37 @@ def test_kpi_filter_composes_with_status_type_and_search():
 
 def test_closed_and_remanded_buckets():
     cases = _cases()
+    orders = [c for c in cases if c.is_order]
     closed = filter_cases(cases, kpi="closed_by_order", today=TODAY)
     remanded = filter_cases(cases, kpi="remanded", today=TODAY)
-    assert {c.ref_id for c in closed} == {"OR", "OR2"}
+    # B-134: an order stays open; this fixture has no notice before the
+    # orders, so nothing is "closed by order" yet.
+    assert {c.ref_id for c in orders} == {"OR", "OR2"}
+    assert all(c.status == "Open" for c in orders)
+    assert closed == []
     assert [c.ref_id for c in remanded] == ["RM"]
+
+
+def test_closed_by_order_bucket_counts_the_notice_not_the_order():
+    notices = [
+        {"index": 1, "notice_type": "DRC-01", "ref_id": "CH-N",
+         "section": "73", "issued_on": "01-Sep-2026",
+         "due_date": "01-Oct-2026", "status": "Pending",
+         "case_id": "9001", "files": ["notice-01/n.pdf"]},
+        {"index": 2, "notice_type": "DRC-07", "ref_id": "CH-O",
+         "section": "73", "issued_on": "18-Dec-2026", "status": "Closed",
+         "case_id": "9001", "is_order": True,
+         "order_files": ["notice-02/o.pdf"],
+         "files": ["notice-02/o.pdf"]},
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+        _write_meta(tmp, notices)
+        from ui.gst_proceedings_model import build_cases
+        cases = build_cases(tmp, [], today=TODAY)
+    rows = filter_cases(cases, kpi="closed_by_order", today=TODAY)
+    assert [c.ref_id for c in rows] == ["CH-N"]
+    order = next(c for c in cases if c.is_order)
+    assert order.status == "Open"
 
 
 def test_overdue_limitations_bucket():

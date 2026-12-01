@@ -46,6 +46,7 @@ from ui.eproc_ui_kit import (          # re-exported: shared with the GST worksp
     _urgency_color,
 )
 from ui.eproceedings_model import (
+    _closed_by_order_count,
     _parse_date,
     build_cases,
     compute_limitations,
@@ -755,13 +756,15 @@ class EProceedingsWorkspace(QWidget):
 
     @staticmethod
     def _has_closed_by_order(case) -> bool:
-        """A case counts as 'closed by order' when an order closed its
-        notices/appeal and nothing further is pending."""
-        if case.case_open:
-            return False
-        return any(doc.kind in ("order", "appeal-order") and doc.status
-                   in ("Closed", "Limitation expired", "Resolved")
-                   for doc in case.docs)
+        """A case counts as 'closed by order' when a notice/penalty was closed
+        by a later order, or a finished appeal-order exists.
+
+        Mirrors the ``closed_by_order`` rule in
+        :func:`ui.eproceedings_model.kpis` so the KPI count and the card's
+        filtered list always agree.  An open order case still counts: B-134
+        keeps it open for the appeal decision.
+        """
+        return _closed_by_order_count(case) > 0
 
     # ------------------------------------------------------------------
     # Case list

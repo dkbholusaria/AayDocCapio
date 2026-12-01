@@ -15,8 +15,11 @@ cleanup when a client was deleted.
 
 ### 1. Manual close beats derived close
 
-A GST case is *derived* closed when it carries an order/appeal-order/remand or a
-closing status word. A manual entry in the vault key `gst_case_state` is the
+A GST case is *derived* closed when it carries a closing status word or a
+portal closure. **B-134 amendment:** an order/appeal-order/remand is not a
+chain-wide closure — it closes the notices/replies that came before it, while
+the order itself stays open for the appeal decision. A manual entry in the
+vault key `gst_case_state` is the
 final word: reopening a case that has an order keeps it open. This mirrors
 `eproc_case_state` for Income Tax (`ui/eproceedings.py`), so the two workspaces
 behave the same way and a user who reopens a case by hand is not overruled by
@@ -77,6 +80,18 @@ move is reported while the folder stays where it is.
 One orchestration function (`core.client_delete.delete_clients`) serves all three
 delete paths (row menu, bulk selection, Client Master) and saves the vault once
 per batch.
+
+### 7. B-134 — order stays open, related notices close
+
+When an order is received, every notice/reply in the same chain that is dated
+on or before the order closes. The order itself keeps status `Open`, even when
+the portal reports the case closed, because an appeal may still be filed. This
+applies to GST and Income Tax.
+
+GST chains use the real `case_id`, or for registration-cancellation (`CNREG`)
+rows the shared ARN in the attachment filenames, because those rows often have
+no shared case id and different references. A generic form code alone is never
+used as a chain key. Manual close/reopen remains the final word.
 
 ## Consequences
 
