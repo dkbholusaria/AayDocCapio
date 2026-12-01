@@ -18,6 +18,7 @@ from PyQt6.QtCore import pyqtSignal, Qt
 from PyQt6.QtGui import QColor
 
 from ui._theme import _t
+from ui.table_sort import HeaderSorter, rank_key, text_key
 from core.litigation.model import EVENT_KIND_LABELS, MODULE_LABELS, format_action
 
 # Matter and AY intentionally stay out of the table (they live in the side
@@ -26,6 +27,21 @@ _COLS = ("Module", "Client", "Type", "Issued", "Reply due", "Status",
          "Urgency", "Case")
 
 _URGENCY_ORDER = {"High": 0, "Medium": 1, "Low": 2, "": 3}
+
+_STATUS_ORDER = ("Open", "In progress", "Pending", "Closed")
+
+# F-47: one key per column.  Dates use the dates the model already parsed,
+# so DD-Mon-YYYY text never sorts alphabetically.
+_SORT_KEYS = {
+    0: lambda c: text_key(c.module_label),
+    1: lambda c: text_key(c.client_name or c.client_pan),
+    2: lambda c: text_key(c.case_type),
+    3: lambda c: c.issued_date,
+    4: lambda c: c.due_date,
+    5: lambda c: rank_key(_STATUS_ORDER)(c.status),
+    6: lambda c: rank_key(("High", "Medium", "Low"))(c.urgency),
+    7: lambda c: text_key(c.title),
+}
 
 _KIND_COLOR = {
     "reply_due": "error",
@@ -113,6 +129,10 @@ class LitigationDashboard(QWidget):
                               (5, 100), (6, 76)):
             self._table.setColumnWidth(column, width)
         hdr.setStretchLastSection(True)
+        # F-47: sortable headers; the urgency-first default below stays until
+        # a header is clicked.
+        self._sorter = HeaderSorter(
+            self._table, _SORT_KEYS, on_change=self._re_sort)
         split.addWidget(self._table, 1)
 
         self._side = self._mk_side(t)
@@ -335,11 +355,28 @@ class LitigationDashboard(QWidget):
             ).lower():
                 continue
             rows.append(case)
-        rows.sort(key=lambda c: (
-            _URGENCY_ORDER.get(c.urgency, 3),
-            0 if not c.closed else 1,
-            c.client_name.lower(), c.title.lower()))
+        if self._sorter.state.active:
+            rows = self._sorter.sort(rows)
+        else:
+            rows.sort(key=lambda c: (
+                _URGENCY_ORDER.get(c.urgency, 3),
+                0 if not c.closed else 1,
+                c.client_name.lower(), c.title.lower()))
         self._render(rows)
+
+    def _re_sort(self, *_):
+        """Header click: keep the same case selected through the re-order."""
+        uid = self._selected_case.uid if self._selected_case else None
+        self._apply_filter()
+        if uid is None:
+            return
+        for row, case in enumerate(self._rows):
+            if case.uid == uid:
+                self._table.blockSignals(True)
+                self._table.selectRow(row)
+                self._table.blockSignals(False)
+                self._render_detail(case)
+                break
 
     def _render(self, cases):
         t = _t()

@@ -10,6 +10,7 @@ from PyQt6.QtGui import QColor
 
 from config import _app_dir
 from ui._theme import _t
+from ui.table_sort import attach_item_sorting
 from ui.helpers import _btn, _lbl
 from ui.widgets import StyledComboBox
 from themes import MONO_FONT_NAME as _MONO_FONT
@@ -245,12 +246,18 @@ class LogHistoryDialog(QDialog):
                 status_item.setForeground(QColor("#92400E" if is_light else "#FCD34D"))
             else:
                 status_item.setForeground(QColor(t.text_primary))
+            status_item.setData(Qt.ItemDataRole.UserRole, entry)
             tbl.setItem(row, 1, status_item)
 
         tbl.resizeRowsToContents()
+        attach_item_sorting(tbl, [0, 1])
         tbl.cellDoubleClicked.connect(
             lambda row, _col, _tbl=tbl, _entries=entries, _t=t:
-                _StatusDetailDialog(_tbl, _entries[row], _t).exec()
+                _StatusDetailDialog(
+                    _tbl,
+                    _tbl.item(row, 1).data(Qt.ItemDataRole.UserRole)
+                    if _tbl.item(row, 1) is not None else {},
+                    _t).exec()
             if row < len(_entries) else None
         )
         return tbl

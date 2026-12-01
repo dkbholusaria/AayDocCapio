@@ -39,6 +39,7 @@ from PyQt6.QtCore import QRegularExpression
 from config import _app_dir, _default_download_dir, _bundled_dir
 from utils import get_timestamp, notify_windows
 from ui._theme import _t
+from ui.table_sort import HeaderSorter, text_key
 from ui.helpers import _btn, _lbl, _shadow
 from ui.nav_shell import NavShell, _svg_pixmap
 from ui.widgets import StyledComboBox, CheckableComboBox, ClickableCard
@@ -160,7 +161,6 @@ class _ClientPickerDialog(QDialog):
         hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
         hdr.setStretchLastSection(True)
         hdr.setSectionsClickable(True)
-        self._table.setSortingEnabled(True)
         self._table.setColumnWidth(0, 36)
         self._table.setColumnWidth(1, 280)
         self._table.setColumnWidth(2, 120)
@@ -172,29 +172,16 @@ class _ClientPickerDialog(QDialog):
             f"QTableWidget{{alternate-background-color:{t.bg_table_alt};}}")
 
         self._checks = []   # (client_id, QCheckBox)
-        for row, c in enumerate(clients):
-            self._table.setRowHeight(row, 34)
-
-            cb_widget = QWidget()
-            cb_widget.setStyleSheet("background:transparent;")
-            cb_lay = QHBoxLayout(cb_widget)
-            cb_lay.setContentsMargins(0, 0, 0, 0)
-            cb_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            cb = QCheckBox()
-            cb.stateChanged.connect(self._on_check_changed)
-            cb_lay.addWidget(cb)
-            self._table.setCellWidget(row, 0, cb_widget)
-            self._checks.append((c["id"], cb))
-
-            name_item = QTableWidgetItem(c["name"])
-            name_item.setForeground(QColor(t.text_primary))
-            self._table.setItem(row, 1, name_item)
-
-            pan_item = QTableWidgetItem(c["pan"])
-            pan_item.setForeground(QColor(t.text_muted))
-            pan_item.setFont(QFont(_MONO_FONT, 10))
-            pan_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter)
-            self._table.setItem(row, 2, pan_item)
+        # F-47: sort the client records and rebuild the rows, so tick boxes
+        # never drift away from their client (Qt's own sort moves only cells).
+        from ui.table_sort import HeaderSorter, text_key
+        self._sorter = HeaderSorter(
+            self._table,
+            {1: lambda c: text_key(c.get("name")),
+             2: lambda c: text_key(c.get("pan"))},
+            on_change=lambda *_: self._populate_clients(),
+        )
+        self._populate_clients()
 
         # Click on row toggles checkbox
         self._table.cellClicked.connect(self._on_cell_clicked)
@@ -222,6 +209,42 @@ class _ClientPickerDialog(QDialog):
         self._ok_btn.clicked.connect(self.accept)
         btn_row.addWidget(self._ok_btn)
         vl.addLayout(btn_row)
+
+    def _populate_clients(self):
+        """(Re)build rows from the current sort, keeping ticks by client id."""
+        checked = {client_id for client_id, cb in self._checks if cb.isChecked()}
+        t = _t()
+        self._clients = self._sorter.sort(self._clients)
+        self._table.setRowCount(0)
+        self._table.setRowCount(len(self._clients))
+        self._checks = []
+        for row, c in enumerate(self._clients):
+            self._table.setRowHeight(row, 34)
+
+            cb_widget = QWidget()
+            cb_widget.setStyleSheet("background:transparent;")
+            cb_lay = QHBoxLayout(cb_widget)
+            cb_lay.setContentsMargins(0, 0, 0, 0)
+            cb_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            cb = QCheckBox()
+            cb.setChecked(c["id"] in checked)
+            cb.stateChanged.connect(self._on_check_changed)
+            cb_lay.addWidget(cb)
+            self._table.setCellWidget(row, 0, cb_widget)
+            self._checks.append((c["id"], cb))
+
+            name_item = QTableWidgetItem(c["name"])
+            name_item.setForeground(QColor(t.text_primary))
+            self._table.setItem(row, 1, name_item)
+
+            pan_item = QTableWidgetItem(c["pan"])
+            pan_item.setForeground(QColor(t.text_muted))
+            pan_item.setFont(QFont(_MONO_FONT, 10))
+            pan_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter)
+            self._table.setItem(row, 2, pan_item)
+
+        self._on_search(self._search.text())
+        self._on_check_changed(None)
 
     def _on_cell_clicked(self, row, col):
         _, cb = self._checks[row]
@@ -254,7 +277,8 @@ class _ClientPickerDialog(QDialog):
                         cb.setChecked(False)
                         cb.blockSignals(False)
         n = sum(1 for _, cb in self._checks if cb.isChecked())
-        self._ok_btn.setEnabled(n == 1 if self._mode == "edit" else n >= 1)
+        if hasattr(self, "_ok_btn"):
+            self._ok_btn.setEnabled(n == 1 if self._mode == "edit" else n >= 1)
         if self._mode == "delete":
             self._count_lbl.setText(f"{n} selected" if n else "")
 
@@ -1746,9 +1770,18 @@ class AayDocCapioApp(QMainWindow):
         header.setSectionResizeMode(self._TC_ACTS,   QHeaderView.ResizeMode.Interactive)
 
         header.setSortIndicatorShown(False)
-        header.sectionClicked.connect(self._on_header_clicked)
-        self._current_sort_col = -1
-        self._current_sort_order = Qt.SortOrder.AscendingOrder
+        # F-47: sort the client records, then let refresh_grid rebuild every
+        # row — Qt's own sort moves items but not the checkbox/path widgets.
+        from ui.table_sort import HeaderSorter, text_key
+        self._client_sorter = HeaderSorter(
+            self.client_table,
+            {
+                self._TC_NAME: lambda a: text_key(a.get("name")),
+                self._TC_GROUP: lambda a: text_key(a.get("group")),
+                self._TC_PAN: lambda a: text_key(a.get("pan")),
+            },
+            on_change=lambda *_: self.refresh_grid(),
+        )
 
         self.client_table.cellClicked.connect(self._on_cell_clicked)
         self.client_table.cellDoubleClicked.connect(self._on_cell_double_clicked)
@@ -1850,39 +1883,6 @@ class AayDocCapioApp(QMainWindow):
 
     def _on_cell_entered(self, row, col):
         pass
-
-    def _on_header_clicked(self, logical_index):
-        if logical_index not in (self._TC_NAME, self._TC_GROUP, self._TC_PAN):
-            return
-            
-        header = self.client_table.horizontalHeader()
-        
-        # Toggle or initialize sort
-        if self._current_sort_col == logical_index:
-            self._current_sort_order = (
-                Qt.SortOrder.DescendingOrder 
-                if self._current_sort_order == Qt.SortOrder.AscendingOrder 
-                else Qt.SortOrder.AscendingOrder
-            )
-        else:
-            self._current_sort_col = logical_index
-            self._current_sort_order = Qt.SortOrder.AscendingOrder
-            
-        # Visually show active sort indicator
-        header.setSortIndicatorShown(True)
-        header.setSortIndicator(self._current_sort_col, self._current_sort_order)
-        
-        # Perform sort
-        self.client_table.setSortingEnabled(True)
-        self.client_table.sortByColumn(self._current_sort_col, self._current_sort_order)
-        self.client_table.setSortingEnabled(False)
-        
-        for row_idx in range(self.client_table.rowCount()):
-            item = self.client_table.item(row_idx, self._TC_NAME)
-            if item:
-                row_id = item.data(Qt.ItemDataRole.UserRole)
-                row_selected = row_id in self.selected_ids
-                self._apply_row_style(row_idx, row_selected, row_idx)
 
     def _mk_control_bar(self):
         bar = QFrame()
@@ -2443,6 +2443,9 @@ class AayDocCapioApp(QMainWindow):
                          or q in (a.get("pan") or "").lower()
                          or q in (a.get("group") or "").lower()]
 
+        if getattr(self, "_dl_sorter", None) is not None:
+            assessees = self._dl_sorter.sort(assessees)
+
         table.setRowCount(len(assessees))
         for i, a in enumerate(assessees):
             cb_container = QWidget()
@@ -2658,6 +2661,15 @@ class AayDocCapioApp(QMainWindow):
             f"QHeaderView::section{{background-color:{t.bg_header};border:none;"
             f"border-bottom:1px solid {t.border};font-weight:bold;color:{t.text_muted};"
             f"font-size:10px;height:28px;padding-left:4px;}}")
+        # F-47: sort the client records, then rebuild the rows, so the tick
+        # boxes stay with their client.
+        self._dl_sorter = HeaderSorter(
+            self._dl_table,
+            {1: lambda a: text_key(a.get("name")),
+             2: lambda a: text_key(a.get("pan")),
+             3: lambda a: text_key(a.get("group"))},
+            on_change=lambda *_: self._dl_refresh_clients(),
+        )
         sec_a.addWidget(self._dl_table, 1)
         outer.addLayout(sec_a, 1)
         self._dl_refresh_clients()
@@ -4256,6 +4268,8 @@ class AayDocCapioApp(QMainWindow):
         self._checkbox_map.clear()
         self._id_to_row.clear()
         self.assessee_list = self.vault.get_all_assessees()
+        if getattr(self, "_client_sorter", None) is not None:
+            self.assessee_list = self._client_sorter.sort(self.assessee_list)
         self._refresh_group_filter()
         self._dl_refresh_clients()
 
@@ -4448,19 +4462,8 @@ class AayDocCapioApp(QMainWindow):
 
             self._apply_row_style(i, is_selected, i)
 
-        # Re-apply active sort if any
-        if self._current_sort_col in (self._TC_NAME, self._TC_GROUP, self._TC_PAN):
-            self.client_table.setSortingEnabled(True)
-            self.client_table.sortByColumn(self._current_sort_col, self._current_sort_order)
-            self.client_table.setSortingEnabled(False)
-
-            for row_idx in range(self.client_table.rowCount()):
-                item = self.client_table.item(row_idx, self._TC_NAME)
-                if item:
-                    row_id = item.data(Qt.ItemDataRole.UserRole)
-                    row_selected = row_id in self.selected_ids
-                    self._apply_row_style(row_idx, row_selected, row_idx)
-                    
+        # Re-apply the active header sort on the source list before rows were
+        # built; nothing to do here now (see refresh_grid's first lines).
         if hasattr(self, "header_cb"):
             self.header_cb.blockSignals(False)
             

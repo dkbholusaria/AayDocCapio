@@ -15,11 +15,24 @@ from PyQt6.QtGui import (
 from automation.challan_fields import TDS_SECTION_FIELDS, TDS_OTHER_FIELDS
 
 from ui._theme import _t
+from ui.table_sort import (
+    HeaderSorter, attach_item_sorting, date_key, number_key, text_key,
+)
 from ui.helpers import _btn, _lbl, _status_style, _UI_FONT, _icon_path
 from ui.widgets import CheckableComboBox
 from automation.doc_types import match_doc_type
 from config import _open_path, _log_open, _app_dir
 from themes import MONO_FONT_NAME as _MONO_FONT
+
+
+def _parse_table_date(text):
+    """Parse a dialog table's date/timestamp for typed sorting (F-47)."""
+    for fmt in ("%d-%b-%Y %H:%M:%S", "%d-%b-%Y", "%d-%m-%Y"):
+        try:
+            return datetime.datetime.strptime(text, fmt).date()
+        except (TypeError, ValueError):
+            continue
+    return None
 
 
 # ── Manage Years Dialog ───────────────────────────────────────────────────────
@@ -603,6 +616,7 @@ class DownloadTdsChallansDialog(QDialog):
             id_item.setFont(QFont(_MONO_FONT, 10))
             self._table.setItem(r, 0, id_item)
             self._table.setItem(r, 1, QTableWidgetItem(c.get("name", "")))
+        attach_item_sorting(self._table, [0, 1])
         vl.addWidget(self._table, 1)
 
         if not self._all_clients:
@@ -3844,6 +3858,20 @@ class GenerateChallansDialog(QDialog):
         self._table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self._table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self._table.cellDoubleClicked.connect(self._edit_row)
+        # F-47: sortable headers. Sorting reorders self._row_data (the rows
+        # are rendered from it and _edit_row indexes it); Total Amount uses
+        # the typed row total so 1,000 sorts after 999, not before it.
+        self._sorter = HeaderSorter(
+            self._table,
+            {
+                self._COL_PAN: lambda r: text_key(r.get("pan")),
+                self._COL_NAME: lambda r: text_key(
+                    self._client_name_for(r.get("pan"))),
+                self._COL_TOTAL: lambda r: self._row_total(r) or None,
+                self._COL_MODE: lambda r: text_key(r.get("payment_mode")),
+                self._COL_BANK: lambda r: text_key(r.get("bank")),
+            },
+            on_change=lambda *_: self._refresh_table())
         # Same theme-aware table/header styling BatchProgressDialog already
         # uses — without it, QTableWidget falls back to native (light)
         # colors regardless of the app's dark/light theme, which is exactly
@@ -3990,6 +4018,14 @@ class GenerateChallansDialog(QDialog):
                 pass
         return total
 
+    def _client_name_for(self, pan) -> str:
+        wanted = (pan or "").upper()
+        if not wanted:
+            return ""
+        match = next((a for a in self._income_tax_clients()
+                      if a.get("pan", "").upper() == wanted), None)
+        return match.get("name", "") if match else ""
+
     def _row_bank_problem(self, row: dict) -> str:
         # Delegates to automation.challan_generator.bank_problem() — the
         # single source of truth shared with ChallanRowDetailDialog (the
@@ -4040,7 +4076,18 @@ class GenerateChallansDialog(QDialog):
 
     def _refresh_table(self):
         _bt = _t()
+        # F-47: remember the selected record by PAN so sorting (or an edit
+        # that re-renders) keeps the same row selected after the rebuild.
+        selected_pan = None
+        sel_rows = {idx.row() for idx in self._table.selectedIndexes()}
+        if len(sel_rows) == 1:
+            r = next(iter(sel_rows))
+            if 0 <= r < len(self._row_data):
+                selected_pan = (self._row_data[r].get("pan") or "").upper() or None
+
+        self._row_data = self._sorter.sort(self._row_data)
         clients = self._income_tax_clients()
+        self._table.clearSelection()
         self._table.setRowCount(len(self._row_data))
         for i, row in enumerate(self._row_data):
             pan = (row.get("pan") or "").upper()
@@ -4085,6 +4132,12 @@ class GenerateChallansDialog(QDialog):
             if problem:
                 bank_item.setToolTip(problem.capitalize() + ".")
             self._table.setItem(i, self._COL_BANK, bank_item)
+
+        if selected_pan:
+            for i, row in enumerate(self._row_data):
+                if (row.get("pan") or "").upper() == selected_pan:
+                    self._table.selectRow(i)
+                    break
 
         self._update_footer_counts()
 
@@ -4522,6 +4575,22 @@ class TdsChallanRowDetailDialog(QDialog):
         self._sec_table.verticalHeader().setVisible(False)
         self._sec_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self._sec_table.doubleClicked.connect(lambda *_: self._edit_section())
+        # F-47: read-only cells but _edit_section/_remove_section index
+        # self.row["sections"] by row. Sort (original_index, section) pairs and
+        # keep the original index in the Code item's UserRole, so an action
+        # still edits the record the user actually clicked after sorting.
+        from automation.tds_sections import description_for as _description_for
+        self._sec_sorter = HeaderSorter(
+            self._sec_table,
+            {
+                0: lambda pair: text_key(pair[1].get("section_code")),
+                1: lambda pair: text_key(
+                    _description_for(pair[1].get("section_code"))),
+                2: lambda pair: number_key(pair[1].get("tax")),
+                3: lambda pair: number_key(pair[1].get("surcharge")),
+                4: lambda pair: number_key(pair[1].get("cess")),
+            },
+            on_change=lambda *_: self._fill_sections())
         vl.addWidget(self._sec_table, 1)
 
         sec_btns = QHBoxLayout()
@@ -4609,14 +4678,42 @@ class TdsChallanRowDetailDialog(QDialog):
     def _fill_sections(self):
         from automation.tds_sections import description_for
         secs = self.row.get("sections", [])
-        self._sec_table.setRowCount(len(secs))
-        for r, sec in enumerate(secs):
+        # F-47: rows are (original_index, section) pairs, sorted by the
+        # shared HeaderSorter; the original index rides on the Code item so
+        # Edit/Remove act on the clicked section, not its display position.
+        # Re-select the same section after a re-render so a sort click does
+        # not silently drop the row the user was working on.
+        remember = self._selected_section_index()
+        pairs = self._sec_sorter.sort(list(enumerate(secs)))
+        self._sec_table.setRowCount(len(pairs))
+        restored = -1
+        for r, (index, sec) in enumerate(pairs):
             code = str(sec.get("section_code", ""))
             vals = [code, description_for(code),
                     str(sec.get("tax", 0)), str(sec.get("surcharge", 0)), str(sec.get("cess", 0))]
             for c, v in enumerate(vals):
-                self._sec_table.setItem(r, c, QTableWidgetItem(v))
+                item = QTableWidgetItem(v)
+                if c == 0:
+                    item.setData(Qt.ItemDataRole.UserRole, index)
+                self._sec_table.setItem(r, c, item)
+            if index == remember:
+                restored = r
+        if restored >= 0:
+            self._sec_table.selectRow(restored)
         self._update_hint()
+
+    def _selected_section_index(self):
+        """Original index in self.row["sections"] for the current row, or -1."""
+        row = self._sec_table.currentRow()
+        if row < 0:
+            return -1
+        item = self._sec_table.item(row, 0)
+        if item is None:
+            return -1
+        try:
+            return int(item.data(Qt.ItemDataRole.UserRole))
+        except (TypeError, ValueError):
+            return -1
 
     def _add_section(self):
         if len(self.row.get("sections", [])) >= 20:
@@ -4629,8 +4726,8 @@ class TdsChallanRowDetailDialog(QDialog):
             self._fill_sections()
 
     def _edit_section(self):
-        r = self._sec_table.currentRow()
-        if r < 0:
+        r = self._selected_section_index()
+        if r < 0 or r >= len(self.row.get("sections", [])):
             return
         dlg = TdsSectionEditDialog(self, self.row["sections"][r])
         if dlg.exec() == QDialog.DialogCode.Accepted:
@@ -4638,8 +4735,8 @@ class TdsChallanRowDetailDialog(QDialog):
             self._fill_sections()
 
     def _remove_section(self):
-        r = self._sec_table.currentRow()
-        if r < 0:
+        r = self._selected_section_index()
+        if r < 0 or r >= len(self.row.get("sections", [])):
             return
         del self.row["sections"][r]
         self._fill_sections()
@@ -4742,6 +4839,21 @@ class GenerateTdsChallansDialog(QDialog):
         self._table.verticalHeader().setVisible(False)
         self._table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self._table.doubleClicked.connect(lambda *_: self._edit_row())
+        # F-47: sort the source rows (self._row_data) and rebuild; Edit/Remove
+        # read currentRow, which then matches the rendered order. Total sorts
+        # on the typed tds_row_total, not the formatted "₹1,200" text.
+        from automation.challan_generator_tds import tds_row_total as _total
+        self._sorter = HeaderSorter(
+            self._table,
+            {
+                0: lambda r: text_key(r.get("tan")),
+                1: lambda r: text_key(r.get("name")),
+                2: lambda r: len(r.get("sections", [])),
+                3: lambda r: _total(r),
+                4: lambda r: text_key(r.get("payment_mode")),
+                5: lambda r: text_key(r.get("bank")),
+            },
+            on_change=lambda *_: self._refresh())
         vl.addWidget(self._table, 1)
 
         footer = QHBoxLayout()
@@ -4762,13 +4874,29 @@ class GenerateTdsChallansDialog(QDialog):
 
     def _refresh(self):
         from automation.challan_generator_tds import tds_row_total
+        # F-47: keep the selected row (an edit/remove re-render) on the same
+        # record — TAN+name identifies a row well enough to restore it.
+        selected_key = None
+        r_now = self._table.currentRow()
+        if 0 <= r_now < len(self._row_data):
+            selected_key = self._row_key(self._row_data[r_now])
+        self._row_data = self._sorter.sort(self._row_data)
         self._table.setRowCount(len(self._row_data))
+        selected_row = -1
         for r, row in enumerate(self._row_data):
             vals = [row.get("tan", ""), row.get("name", ""), str(len(row.get("sections", []))),
                     f"₹{tds_row_total(row):,.0f}", row.get("payment_mode", ""),
                     row.get("bank", "")]
             for c, v in enumerate(vals):
                 self._table.setItem(r, c, QTableWidgetItem(v))
+            if selected_key is not None and self._row_key(row) == selected_key:
+                selected_row = r
+        if selected_row >= 0:
+            self._table.selectRow(selected_row)
+
+    @staticmethod
+    def _row_key(row: dict) -> tuple:
+        return (row.get("tan", ""), row.get("name", ""))
 
     def _add_row(self):
         if not self._tan_clients:
@@ -5735,10 +5863,20 @@ class MailDocsDialog(QDialog):
         self._table.setWordWrap(False)
         self._table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
-        self._sort_col = -1
-        self._sort_order = Qt.SortOrder.AscendingOrder
-        hdr.setSortIndicatorShown(False)
-        hdr.sectionClicked.connect(self._on_header_clicked)
+        # F-47: the shared HeaderSorter replaces the bespoke click handler.
+        # Sorting still flushes the inline Email/CC editors first (and re-
+        # applies the active filter) via _sort_and_repopulate.
+        self._sorter = HeaderSorter(
+            self._table,
+            {
+                self._COL_NAME: lambda c: text_key(c.get("name")),
+                self._COL_PAN: lambda c: text_key(c.get("pan")),
+                self._COL_EMAIL: lambda c: text_key(c.get("email")),
+                self._COL_CC: lambda c: text_key(c.get("cc")),
+                self._COL_FILES: lambda c: sum(
+                    1 for a in c.get("attachments", []) if self._keep(a)),
+            },
+            on_change=lambda *_: self._sort_and_repopulate())
 
         main.addWidget(self._table, stretch=1)
 
@@ -6019,25 +6157,7 @@ class MailDocsDialog(QDialog):
 
     # ── sort ──────────────────────────────────────────────────────────────────
 
-    def _on_header_clicked(self, col: int):
-        if col == self._COL_CHK:
-            return
-        hdr = self._table.horizontalHeader()
-        if self._sort_col == col:
-            self._sort_order = (
-                Qt.SortOrder.DescendingOrder
-                if self._sort_order == Qt.SortOrder.AscendingOrder
-                else Qt.SortOrder.AscendingOrder
-            )
-        else:
-            self._sort_col = col
-            self._sort_order = Qt.SortOrder.AscendingOrder
-        hdr.setSortIndicatorShown(True)
-        hdr.setSortIndicator(self._sort_col, self._sort_order)
-        self._sort_and_repopulate()
-
     def _sort_and_repopulate(self):
-        # Capture current state keyed by PAN (stable, not row-index dependent)
         checked_pans = {pan for pan, chk in self._checkboxes.items() if chk.isChecked()}
         live_emails  = {pan: ed.text() for pan, ed in self._email_edits.items()}
         live_cc      = {pan: ed.text() for pan, ed in self._cc_edits.items()}
@@ -6050,18 +6170,9 @@ class MailDocsDialog(QDialog):
             if c["pan"] in live_cc:
                 c["cc"] = live_cc[c["pan"]]
 
-        # Sort clients list by chosen column
-        rev = (self._sort_order == Qt.SortOrder.DescendingOrder)
-        key_map = {
-            self._COL_NAME:  lambda c: c["name"].lower(),
-            self._COL_PAN:   lambda c: c["pan"].lower(),
-            self._COL_EMAIL: lambda c: c.get("email", "").lower(),
-            self._COL_CC:    lambda c: c.get("cc", "").lower(),
-            self._COL_FILES: lambda c: sum(1 for a in c["attachments"] if self._keep(a)),
-        }
-        key_fn = key_map.get(self._sort_col)
-        if key_fn:
-            self._clients.sort(key=key_fn, reverse=rev)
+        # F-47: sort through the shared HeaderSorter (typed keys, blanks
+        # last) instead of a hand-rolled key map + reverse flag.
+        self._clients = self._sorter.sort(self._clients)
 
         # Repopulate with sorted order, restoring checked state and status
         self._populate_table(checked_pans=checked_pans, status_map=live_status)
@@ -6754,6 +6865,22 @@ class ReturnStatusDialog(QDialog):
             f"padding:0 8px;}}")
         layout.addWidget(self._table, stretch=1)
 
+        # F-47: rows carry QCheckBox cell widgets, so Qt must never move the
+        # cells; sort self._row_data and rebuild. Ticks live in
+        # self._checked_keys, so they survive the rebuild. The checkbox
+        # column (0) has no key: it shows no arrow and does nothing.
+        self._sorter = HeaderSorter(
+            self._table,
+            {
+                self._COL_PAN: lambda r: text_key(r["pan"]),
+                self._COL_NAME: lambda r: text_key(r["name"]),
+                self._COL_AY: lambda r: text_key(r["ay"]),
+                self._COL_STATUS: lambda r: text_key(r["status"]),
+                self._COL_LAST_CHECKED: lambda r: date_key(
+                    _parse_table_date)(r["ts"]),
+            },
+            on_change=lambda *_: self._refresh_table())
+
         hint = QLabel(
             "Pick a specific Year to select clients and check their current status "
             "live from the portal. \"All Years\" is browse-only.")
@@ -6838,6 +6965,10 @@ class ReturnStatusDialog(QDialog):
 
         self._row_data = rows
         allow_select = bool(ay_value)
+        # F-47: sort the filtered records, then populate (checkbox widgets
+        # are rebuilt per row, so they can never drift from their client).
+        rows = self._sorter.sort(self._row_data)
+        self._row_data = rows
         self._table.setRowCount(len(rows))
         for i, r in enumerate(rows):
             self._table.setRowHeight(i, 34)
@@ -7382,6 +7513,28 @@ class ReturnStatusTab(QWidget):
             f"QHeaderView::section{{background-color:{t.bg_header};border:none;"
             f"border-right:1px solid {t.border};border-bottom:1px solid {t.border};"
             f"font-weight:bold;color:{t.text_muted};font-size:11px;height:32px;padding:0 8px;}}")
+        # F-47: two cell-widget columns (tick box, Audit Applicable) mean the
+        # rows are always rebuilt from sorted source records — Qt never moves
+        # the widgets. Ticks live in self._checked_keys, so they survive.
+        # The checkbox column (0) has no key and shows no sort arrow.
+        self._sorter = HeaderSorter(
+            self._table,
+            {
+                self._COL_NAME: lambda r: text_key(r["name"]),
+                self._COL_GROUP: lambda r: text_key(r["group"]),
+                self._COL_PAN: lambda r: text_key(r["pan"]),
+                self._COL_FILED: lambda r: self._yes_no_key(r, "filed"),
+                self._COL_SECTION: lambda r: text_key(r["section"]),
+                self._COL_REVISED: lambda r: self._yes_no_key(r, "revised"),
+                self._COL_REV_SEC: lambda r: text_key(r["revised_section"]),
+                self._COL_RECTIFIED: lambda r: self._yes_no_key(r, "rectified"),
+                self._COL_STATUS: lambda r: text_key(r["status"]),
+                self._COL_EVERIFY: lambda r: self._everify_key(r),
+                self._COL_REFUND: lambda r: self._refund_key(r),
+                self._COL_AUDIT: lambda r: self._yes_no_key(r, "audit_on"),
+                self._COL_AUDIT_REPORT: lambda r: self._audit_report_key(r),
+            },
+            on_change=lambda *_: self._refresh_table())
         outer.addWidget(self._table, 1)
 
         hint = _lbl(
@@ -7391,6 +7544,41 @@ class ReturnStatusTab(QWidget):
             "downloaded-forms fallback.", 10, color=t.text_muted)
         hint.setWordWrap(True)
         outer.addWidget(hint)
+
+    # ── helpers ──
+    @staticmethod
+    def _yes_no_key(row: dict, key: str):
+        """F-47: Yes before No, an un-fetched flag last (so blanks stay last)."""
+        value = row.get(key)
+        if value is None:
+            return None
+        return 0 if value else 1
+
+    @staticmethod
+    def _refund_key(row: dict):
+        # Refund state in the displayed order; no state sorts last.
+        order = {"paid": 0, "adjusted": 1, "pending": 2}
+        return order.get(row.get("refund_status") or "", None)
+
+    @staticmethod
+    def _everify_key(row: dict):
+        # Match the displayed value: use the stored flag, else the same
+        # derived rule _refresh_table uses. Not filed means blank (last).
+        if not row.get("filed"):
+            return None
+        value = row.get("everify_pending")
+        if value is None:
+            from automation.return_status import compute_everify_pending
+            value = compute_everify_pending(
+                row.get("filed"), row.get("e_verified"), row.get("status", ""))
+        return 0 if value else 1
+
+    @staticmethod
+    def _audit_report_key(row: dict):
+        value = row.get("audit_report")
+        if value is None:
+            return None
+        return 0 if value else 1
 
     # ── data ──
     def _current_ay(self) -> str:
@@ -7482,6 +7670,10 @@ class ReturnStatusTab(QWidget):
         from automation.return_status import compute_everify_pending
         all_rows = self._client_rows()
         rows = [r for r in all_rows if self._passes_filters(r)]
+        # F-47: sort after filtering, before populating — the tick boxes and
+        # Audit Applicable widgets are created in this loop, so they always
+        # match the record they are drawn for.
+        rows = self._sorter.sort(rows)
         self._row_data = rows
         table = self._table
         table.setRowCount(len(rows))

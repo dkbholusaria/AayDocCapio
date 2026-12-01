@@ -56,6 +56,7 @@ from ui.eproc_ui_kit import (
     limitation_note,
 )
 from ui.gst_case_timeline import GstCaseTimeline
+from ui.table_sort import HeaderSorter, rank_key, text_key
 from ui.gst_proceedings_model import (
     LIMITATION_NOTE,
     GstCase,
@@ -113,6 +114,22 @@ _STATUS_FILTERS = ("All", "Open", "Overdue", "Replied", "Remanded",
 
 _COLUMNS = ("Issued", "Client / GSTIN", "Type", "Description",
             "Reference / Case ID", "Due", "Amount", "Status", "Chain")
+
+# F-47: one typed key per column; the table renders source cases in this
+# order so the detail pane never drifts from the selected row.
+_GST_STATUS_RANK = ("Open", "Overdue", "Replied", "Remanded",
+                    "Under appeal", "Closed")
+_GST_SORT_KEYS = {
+    0: lambda c: _parse_date(c.display_issued),
+    1: lambda c: text_key(f"{c.client_name or c.client_key} {c.gstin}"),
+    2: lambda c: text_key(c.notice_type or "Notice"),
+    3: lambda c: text_key(c.description),
+    4: lambda c: text_key(c.case_id or c.ref_id or c.app_def_id),
+    5: lambda c: _parse_date(c.display_due),
+    6: lambda c: amount_value(c) or None,
+    7: lambda c: rank_key(_GST_STATUS_RANK)(c.status),
+    8: lambda c: len(c.chains),
+}
 
 _ATTACHMENT_GROUPS = (
     ("notice", "Notices"),
@@ -352,6 +369,8 @@ class GstProceedingsWorkspace(QWidget):
         for column, width in ((0, 92), (1, 150), (2, 82), (4, 150),
                               (5, 92), (6, 92), (7, 92), (8, 84)):
             self._table.setColumnWidth(column, width)
+        self._sorter = HeaderSorter(
+            self._table, _GST_SORT_KEYS, on_change=lambda *_: self._render_list())
         left_lay.addWidget(self._table, 1)
         splitter.addWidget(left)
 
@@ -523,7 +542,7 @@ class GstProceedingsWorkspace(QWidget):
                             kind, self._kpi_filter or "")
 
     def _render_list(self) -> None:
-        cases = self._filtered()
+        cases = self._sorter.sort(self._filtered())
         self._row_cases = {row: case for row, case in enumerate(cases)}
         self._table.blockSignals(True)
         self._table.setRowCount(0)
