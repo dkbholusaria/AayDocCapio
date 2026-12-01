@@ -2132,6 +2132,12 @@ class AayDocCapioApp(QMainWindow):
         layout.addLayout(cal_row)
         self._refresh_calendar_sync_summary()
 
+        _section("BACKUP & RESTORE")
+        from ui.backup import build_backup_section
+        _backup_section, self._backup_service = build_backup_section(self, self.vault)
+        self._backup_section = _backup_section
+        layout.addWidget(_backup_section)
+
         _section("APPEARANCE")
         theme_row = QHBoxLayout()
         theme_row.setSpacing(8)

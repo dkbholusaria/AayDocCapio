@@ -14,6 +14,7 @@ Documentation/ISSUES_BACKLOG.md
 outputs/
 
 # Failure diagnostics (screenshots/HTML dumps) — may contain session/session data
+AayDocCapio-Backups/
 debug/
 
 # Test data, mockups, sample files — never commit

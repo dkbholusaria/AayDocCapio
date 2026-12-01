@@ -6,6 +6,17 @@ All notable changes to AayDocCapio are documented here.
 
 ### New Features
 
+#### Backup and restore (F-19, #19)
+- **A new Backup & Restore section in Settings** — shows the last backup, its result, the next scheduled run, where backups are kept and how much of the maximum size is used
+- **One-click full backup** to a folder of your choice; later backups are incremental and only carry what changed
+- **Scheduled backups** — daily, weekly, every N days or every N hours, with a run time, active weekdays, a full-backup interval, and a missed run caught up on the next launch
+- **A maximum backup size and retention** — keep the last few backup sets and drop old ones; the newest backup and everything needed to restore it are never deleted
+- **Purge old backups** shows exactly what will be deleted and asks first
+- **Restore wizard** — pick a backup folder or file, see each snapshot's date, clients and documents, validate it, then restore everything, settings and clients only, or documents only
+- **Safe by design** — failures, cancels and a full disk never replace the last good backup, a lock prevents two backups at once, and restore goes through a staging copy with an automatic pre-restore safety backup
+- **Optional password protection** — off by default; the password is never saved
+- **Backup guide** in `Documentation/BACKUP_RESTORE.md` and the format in `Documentation/data_dictionary.md`
+
 #### Deleting a client now cleans everything up (B-40, #40)
 - **No more leftovers after deleting a client** — their litigation matters and fees, case and document notes, hearing dates, GST and Income Tax proceeding records, download and run history are all removed
 - **The client's document folder is moved, not destroyed** — it goes to a `_Deleted Clients` folder inside your documents folder, so nothing is lost by accident; a permanent erase is a separate, twice-confirmed option
