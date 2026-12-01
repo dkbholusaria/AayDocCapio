@@ -17,7 +17,21 @@ pytest.importorskip("PyQt6")
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PyQt6.QtCore import Qt  # noqa: E402
 from PyQt6.QtWidgets import QApplication, QFrame, QLabel  # noqa: E402
+
+from ui.gst_bulk_actions import (  # noqa: E402
+    ACTION_CLOSE,
+    ACTION_REOPEN,
+    ACTION_REPLIED,
+)
+from ui.gst_proceedings import _CHECK_COLUMN  # noqa: E402
+
+# The table leads with the bulk-selection checkbox; data column n is at n + 1.
+CHECK_COLUMN = _CHECK_COLUMN
+_COL_ISSUED = CHECK_COLUMN + 1
+_COL_DUE = CHECK_COLUMN + 6
+_COL_CHAIN = CHECK_COLUMN + 9
 
 ASSESSEES = [{"gst_username": "GSTLOGIN01", "name": "Sample Client"}]
 
@@ -130,10 +144,11 @@ def test_kpi_composes_with_type_filter(app):
 
 def test_display_dates_in_the_table(app):
     _, _, ws = _workspace(app)
-    issued = [ws._table.item(row, 0).text() for row in range(ws._table.rowCount())]
+    issued = [ws._table.item(row, _COL_ISSUED).text()
+              for row in range(ws._table.rowCount())]
     assert "17-Nov-2025" in issued
     # "As Applicable*" is a sentinel, never shown as a date.
-    due_cells = [ws._table.item(row, 5).text()
+    due_cells = [ws._table.item(row, _COL_DUE).text()
                  for row in range(ws._table.rowCount())]
     assert "\u2014" in due_cells
     assert not any("As Applicable" in cell for cell in due_cells)
@@ -142,8 +157,9 @@ def test_display_dates_in_the_table(app):
 def test_raw_portal_date_is_kept_in_the_tooltip(app):
     _, _, ws = _workspace(app)
     for row in range(ws._table.rowCount()):
-        if ws._table.item(row, 0).text() == "17-Nov-2025":
-            assert "17 Nov 2025" in ws._table.item(row, 0).toolTip()
+        if ws._table.item(row, _COL_ISSUED).text() == "17-Nov-2025":
+            assert "17 Nov 2025" in ws._table.item(
+                row, _COL_ISSUED).toolTip()
             return
     pytest.fail("expected the normalised date row")
 
@@ -157,7 +173,7 @@ def test_chain_column_shows_multi_row_chains(app):
          "order_files": ["o.pdf"]},
     ]
     _, _, ws = _workspace(app, notices)
-    chain_cells = [ws._table.item(row, 8).text()
+    chain_cells = [ws._table.item(row, _COL_CHAIN).text()
                    for row in range(ws._table.rowCount())]
     assert chain_cells == ["2 in chain", "2 in chain"]
 
@@ -294,7 +310,8 @@ def test_export_csv_rows_match_the_table(app):
     assert rows[0] == list(_COLUMNS)
     assert len(rows) == ws._table.rowCount() + 1
     for column in range(len(_COLUMNS)):
-        shown = [ws._table.item(row, column).text().replace("\n", " · ")
+        shown = [ws._table.item(row, column + CHECK_COLUMN + 1).text()
+                 .replace("\n", " · ")
                  for row in range(ws._table.rowCount())]
         exported = [row[column] for row in rows[1:]]
         assert shown == exported, column
@@ -366,6 +383,236 @@ def test_copy_case_id_and_folder_helpers_do_not_raise(app):
     ws.goto_case("GSTLOGIN01:01")
     ws._copy_case_id("GSTLOGIN01:01")
     ws._open_case_folder()
+
+
+# ---------------------------------------------------------------------------
+# Bulk selection: a checkbox on a row stands for its whole proceeding chain
+# ---------------------------------------------------------------------------
+
+def _tick(ws, row, checked=True):
+    """Click a row's checkbox cell the way a user would."""
+    item = ws._table.item(row, CHECK_COLUMN)
+    item.setCheckState(Qt.CheckState.Checked if checked
+                       else Qt.CheckState.Unchecked)
+
+
+def _row_of(ws, case_id):
+    for row, case in ws._row_cases.items():
+        if case.id == case_id:
+            return row
+    raise AssertionError(f"{case_id} is not in the table")
+
+
+def _two_chains():
+    """Two open proceedings: the first has two notices in one chain."""
+    return [
+        {"index": 1, "notice_type": "DRC-01", "ref_id": "SAME",
+         "case_id": "CASE-9", "issued_on": "01-Nov-2025",
+         "status": "Pending", "files": []},
+        {"index": 2, "notice_type": "DRC-01", "ref_id": "SAME2",
+         "case_id": "CASE-9", "issued_on": "01-Dec-2025",
+         "status": "Pending", "files": []},
+        {"index": 3, "notice_type": "DRC-01", "ref_id": "AA0000000003",
+         "gstin": "00AAAAA0000A0Z0", "section": "73",
+         "issued_on": "01-Nov-2026", "due_date": "05-Dec-2026",
+         "status": "Pending", "files": []},
+    ]
+
+
+def test_every_row_has_an_unchecked_checkbox_and_every_column_kept(app):
+    from ui.gst_proceedings import _COLUMNS
+    _, _, ws = _workspace(app)
+    assert ws._table.columnCount() == len(_COLUMNS) + 1
+    headers = [ws._table.horizontalHeaderItem(column).text()
+               for column in range(ws._table.columnCount())]
+    assert headers[CHECK_COLUMN] == ""
+    assert headers[CHECK_COLUMN + 1:] == list(_COLUMNS)
+    assert ws._table.rowCount() == 3
+    assert ws.checked_rows_text() == "0 0 0"
+    assert ws.checked_case_ids() == set()
+    for row in range(ws._table.rowCount()):
+        item = ws._table.item(row, CHECK_COLUMN)
+        assert item.flags() & Qt.ItemFlag.ItemIsUserCheckable
+        assert item.checkState() == Qt.CheckState.Unchecked
+
+
+def test_ticking_a_row_checks_its_whole_chain(app):
+    _, _, ws = _workspace(app, _two_chains())
+    assert ws._table.rowCount() == 3
+    _tick(ws, _row_of(ws, "GSTLOGIN01:01"))
+    # Both rows of the CASE-9 proceeding are covered, the other one is not.
+    assert ws.checked_case_ids() == {"GSTLOGIN01:01", "GSTLOGIN01:02"}
+    assert ws.checked_rows_text() == "1 1 0"
+    assert ws.checked_ids_text() == "GSTLOGIN01:01 GSTLOGIN01:02"
+    assert ws.selection_label_text() == "1 chain · 2 records selected"
+
+    # Unticking either row of the chain releases the whole chain.
+    _tick(ws, _row_of(ws, "GSTLOGIN01:02"), checked=False)
+    assert ws.checked_case_ids() == set()
+    assert ws.checked_rows_text() == "0 0 0"
+    assert ws.selection_label_text() == "No cases selected"
+
+
+def test_select_all_checks_only_the_filtered_rows(app):
+    _, _, ws = _workspace(app)
+    ws._status_filter.setCurrentText("Remanded")
+    filtered = {case.id for case in ws._filtered()}
+    assert 0 < len(filtered) < len(ws._cases)
+    every = {case.id for case in ws._cases}
+    # The filtered row is its own chain; selecting it must stay inside it.
+    chain_of_filtered = set()
+    for case_id in filtered:
+        chain_of_filtered |= {case.id for case in ws._cases
+                              if case.chain_key ==
+                              ws._case_by_id[case_id].chain_key}
+
+    ws._select_all.click()
+    assert filtered <= ws.checked_case_ids()
+    assert ws.checked_case_ids() <= chain_of_filtered
+    assert ws._select_all.isChecked()
+
+    # Every filtered row is checked: a second click clears them.
+    ws._select_all.click()
+    assert filtered.isdisjoint(ws.checked_case_ids())
+    assert ws.checked_case_ids() <= every - filtered
+    assert not ws._select_all.isChecked()
+
+
+def test_select_all_ignores_rows_a_filter_hides(app):
+    _, _, ws = _workspace(app)
+    _tick(ws, _row_of(ws, "GSTLOGIN01:03"))
+    ws._status_filter.setCurrentText("Open")
+    filtered = {case.id for case in ws._filtered()}
+    assert "GSTLOGIN01:03" not in filtered
+    ws._select_all.click()
+    assert ws.checked_case_ids() == filtered | {"GSTLOGIN01:03"}
+    ws._select_all.click()
+    assert ws.checked_case_ids() == {"GSTLOGIN01:03"}
+
+
+def test_bulk_close_writes_both_entries_and_reaches_the_store(app):
+    _, vault, ws = _workspace(app, _two_chains())
+    first = {"GSTLOGIN01:01", "GSTLOGIN01:02"}
+    for case_id in first:
+        _tick(ws, _row_of(ws, case_id))
+    assert ws.checked_case_ids() == first
+    assert ws._bulk_buttons[ACTION_CLOSE].isEnabled()
+
+    ws._bulk_buttons[ACTION_CLOSE].click()
+
+    state = vault.get_setting("gst_case_state", {})
+    for case_id in first:
+        assert state[case_id]["closed"] is True, case_id
+        assert state[case_id]["updated"]
+    assert state["GSTLOGIN01:01"]["ref_id"] == "SAME"
+    assert "GSTLOGIN01:03" not in state
+
+    from core.litigation.store import LitigationStore
+    store = LitigationStore(vault)
+    for case_id in first:
+        assert store.case_closed(f"gst:{case_id}") is True
+
+    # One refresh at the end: the rows now read closed, and stay checked.
+    assert ws._case_by_id["GSTLOGIN01:01"].case_open is False
+    assert ws.checked_case_ids() == first
+    assert ws._table.item(_row_of(ws, "GSTLOGIN01:01"), CHECK_COLUMN) \
+        .checkState() == Qt.CheckState.Checked
+    assert ws._bulk_buttons[ACTION_CLOSE].isEnabled() is False
+
+    # One toast for the whole batch, not one per case.
+    assert ws._toast_label.text() == "2 cases closed"
+    assert ws._bulk_buttons[ACTION_REOPEN].isEnabled()
+
+
+def test_bulk_buttons_follow_the_selection(app):
+    _, vault, ws = _workspace(app)
+    buttons = ws._bulk_buttons
+    # Nothing ticked yet: every action is disabled (and hidden).
+    assert [buttons[action].isEnabled()
+            for action in (ACTION_CLOSE, ACTION_REOPEN, ACTION_REPLIED)] \
+        == [False, False, False]
+    assert buttons[ACTION_CLOSE].isHidden()
+    assert ws._bulk_label.isHidden()
+
+    _tick(ws, _row_of(ws, "GSTLOGIN01:01"))
+    assert buttons[ACTION_CLOSE].isEnabled() is True
+    assert buttons[ACTION_REOPEN].isEnabled() is False
+    assert buttons[ACTION_REPLIED].isEnabled() is True
+    assert not buttons[ACTION_CLOSE].isHidden()
+
+    # A closed case offers reopen only.
+    _tick(ws, _row_of(ws, "GSTLOGIN01:01"), checked=False)
+    _tick(ws, _row_of(ws, "GSTLOGIN01:03"))
+    ws._bulk_buttons[ACTION_CLOSE].click()
+    assert ws._case_by_id["GSTLOGIN01:03"].case_open is False
+    assert buttons[ACTION_CLOSE].isEnabled() is False
+    assert buttons[ACTION_REOPEN].isEnabled() is True
+    assert vault.get_setting("gst_case_state")["GSTLOGIN01:03"]["closed"]
+
+
+def test_bulk_mark_replied_marks_each_selected_notice(app):
+    _, vault, ws = _workspace(app)
+    assert ws._case_by_id["GSTLOGIN01:01"].responded is False
+    _tick(ws, _row_of(ws, "GSTLOGIN01:01"))
+    ws._bulk_buttons[ACTION_REPLIED].click()
+
+    from core.litigation.store import LitigationStore
+    store = LitigationStore(vault)
+    assert store.doc_replied("gst:GSTLOGIN01:01") is True
+    # The workspace reads the same override back after its refresh.
+    assert ws._case_by_id["GSTLOGIN01:01"].responded is True
+    assert ws._toast_label.text() == "1 case marked replied"
+
+
+def test_row_click_still_selects_the_detail_without_ticking(app):
+    _, _, ws = _workspace(app)
+    ws.goto_case("GSTLOGIN01:01")
+    ws._table.selectRow(_row_of(ws, "GSTLOGIN01:03"))
+    ws._on_selection()
+    assert ws.selected_case_id() == "GSTLOGIN01:03"
+    assert ws.checked_case_ids() == set()
+
+    # Ticking never moves the detail away from the clicked row.
+    _tick(ws, _row_of(ws, "GSTLOGIN01:01"))
+    assert ws.selected_case_id() == "GSTLOGIN01:03"
+
+
+def test_checkbox_click_in_the_cell_toggles_without_selecting_the_row(app):
+    from PyQt6.QtCore import QPoint
+    from PyQt6.QtTest import QTest
+    _, _, ws = _workspace(app, _two_chains())
+    ws.goto_case("GSTLOGIN01:03")
+    row = _row_of(ws, "GSTLOGIN01:01")
+    rect = ws._table.visualItemRect(ws._table.item(row, CHECK_COLUMN))
+    QTest.mouseClick(ws._table.viewport(), Qt.MouseButton.LeftButton,
+                     Qt.KeyboardModifier.NoModifier,
+                     QPoint(rect.left() + 9, rect.center().y()))
+    app.processEvents()
+    assert ws.checked_case_ids() == {"GSTLOGIN01:01", "GSTLOGIN01:02"}
+    assert ws.selected_case_id() == "GSTLOGIN01:03"
+
+
+def test_single_row_close_reopen_toggle_still_works(app):
+    _, vault, ws = _workspace(app)
+    ws.goto_case("GSTLOGIN01:01")
+    ws._set_case_closed("GSTLOGIN01:01", True)
+    assert vault.get_setting("gst_case_state")["GSTLOGIN01:01"]["closed"] is True
+    assert ws._toast_label.text() == "Case closed"
+    assert ws._case_by_id["GSTLOGIN01:01"].case_open is False
+    ws._set_case_closed("GSTLOGIN01:01", False)
+    assert vault.get_setting("gst_case_state")["GSTLOGIN01:01"]["closed"] is False
+    assert ws._toast_label.text() == "Case reopened"
+    assert ws._case_by_id["GSTLOGIN01:01"].case_open is True
+
+
+def test_bulk_close_of_a_chain_expands_to_the_whole_chain(app):
+    _, vault, ws = _workspace(app, _two_chains())
+    _tick(ws, _row_of(ws, "GSTLOGIN01:01"))
+    ws._bulk_buttons[ACTION_CLOSE].click()
+    state = vault.get_setting("gst_case_state", {})
+    assert state["GSTLOGIN01:01"]["closed"] is True
+    assert state["GSTLOGIN01:02"]["closed"] is True
+    assert "GSTLOGIN01:03" not in state
 
 
 def test_add_note_records_history(app):

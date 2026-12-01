@@ -161,6 +161,36 @@ class LitigationStore:
         if changed:
             self._mirror_case_state(case_uid_value, bool(closed))
 
+    def set_cases_closed(self, closed_by_uid: dict) -> int:
+        """Close/reopen many cases in ONE vault write.
+
+        A bulk action in a workspace must not rewrite the whole store once per
+        row, so the batch path saves once and mirrors once per module key.
+        Returns how many cases actually changed state.
+        """
+        if not closed_by_uid:
+            return 0
+        data = self.get()
+        changed: list[tuple[str, bool]] = []
+        seen: set[str] = set()
+        for uid, closed in (closed_by_uid or {}).items():
+            if not uid or uid in seen:
+                continue
+            seen.add(uid)
+            entry = data["cases"].setdefault(uid, {})
+            was_open = bool(entry.get("closed")) != bool(closed) \
+                or "closed" not in entry
+            entry["closed"] = bool(closed)
+            if was_open:
+                self._append_history(data, uid,
+                                     "closed" if closed else "reopened")
+                changed.append((uid, bool(closed)))
+        if not changed:
+            return 0
+        self.save(data)
+        self._mirror_case_states(changed)
+        return len(changed)
+
     def set_case_ignored(self, case_uid_value: str, ignored: bool) -> None:
         data = self.get()
         entry = data["cases"].setdefault(case_uid_value, {})
@@ -189,6 +219,28 @@ class LitigationStore:
         state[native] = entry
         self._vault.update_setting(key, state)
 
+    def _mirror_case_states(self, pairs) -> None:
+        """Mirror several close/reopen pairs, one write per module key."""
+        by_key: dict[str, dict] = {}
+        for uid, closed in pairs or []:
+            if uid.startswith(f"{MODULE_IT}:"):
+                key = _EPROC_CASE_STATE_KEY
+            elif uid.startswith(f"{MODULE_GST}:"):
+                key = _GST_CASE_STATE_KEY
+            else:
+                continue
+            native = _native_from_uid(uid)
+            by_key.setdefault(key, {})[native] = bool(closed)
+        for key, values in by_key.items():
+            state = self._vault.get_setting(key, {}) or {}
+            state = dict(state) if isinstance(state, dict) else {}
+            for native, closed in values.items():
+                existing = state.get(native)
+                entry = dict(existing) if isinstance(existing, dict) else {}
+                entry["closed"] = closed
+                state[native] = entry
+            self._vault.update_setting(key, state)
+
     def case_close_overrides(self) -> dict:
         return {
             uid: bool(entry.get("closed"))
@@ -213,6 +265,31 @@ class LitigationStore:
                                  "replied" if replied else "unreplied",
                                  _native_from_uid(doc_uid))
         self.save(data)
+
+    def set_docs_replied(self, replied_by_uid: dict) -> int:
+        """Mark many documents replied/unreplied in one vault write."""
+        if not replied_by_uid:
+            return 0
+        data = self.get()
+        changed = 0
+        seen: set[str] = set()
+        for uid, replied in (replied_by_uid or {}).items():
+            if not uid or uid in seen:
+                continue
+            seen.add(uid)
+            entry = data["docs"].setdefault(uid, {})
+            differs = bool(entry.get("replied")) != bool(replied) \
+                or "replied" not in entry
+            entry["replied"] = bool(replied)
+            if differs:
+                self._append_history(data, _history_case_uid(uid),
+                                     "replied" if replied else "unreplied",
+                                     _native_from_uid(uid))
+                changed += 1
+        if not changed:
+            return 0
+        self.save(data)
+        return changed
 
     def set_doc_ignored(self, doc_uid: str, ignored: bool) -> None:
         data = self.get()

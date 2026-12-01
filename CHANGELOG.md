@@ -56,6 +56,12 @@ All notable changes to AayDocCapio are documented here.
 - **The second appeal (Tribunal) clock starts from the appeal order** — 3 months, and it shows as overdue once that window closes
 - **An open appeal is never overdue**, and neither is a hearing
 
+#### Bulk close, reopen and mark replied on GST cases (F-133, #133)
+- **Tick cases on the GST Proceedings list** — every row has a checkbox, and select-all takes exactly what the current search and filters are showing
+- **One tick covers the whole proceeding** — ticking a notice also ticks its order and appeal, so a chain can no longer be half-closed
+- **Close, Reopen or Mark replied in one action** — the change is saved once and a single message says how many cases it touched
+- **Buttons only light up when they would change something** — Close for open cases, Reopen for closed ones, Mark replied for open notices still waiting on a reply
+
 #### GST portal login with captcha solving (F-21)
 - **Automated GST portal login** — a Playwright-based async login that reads the portal's login captcha and signs in, matching the existing ITD automation conventions
 - **Confident captcha reading** — four independent readers (a local CNN via `onnxruntime`, ddddocr at two thresholds, and a multi-render ddddocr vote) with conservative submit rules; unsure reads are refreshed rather than guessed

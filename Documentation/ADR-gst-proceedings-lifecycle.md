@@ -146,3 +146,31 @@ appeal order, so a plain DRC-07 order never got its first-appeal clock.
 `Urgent overdue` is added to the case status vocabulary and the status filter:
 an open demand order whose s.107 window has closed with no appeal. An open
 appeal and a scheduled hearing are never marked overdue.
+
+## Amendment — F-133 bulk actions (2026-12-01)
+
+Issue [#133](https://github.com/dkbholusaria/AayDocCapio/issues/133). One row at
+a time left a proceeding half-done.
+
+### A5. Selection is chain-level, not row-level
+
+A checkbox stands for a whole proceeding chain, and ticking one row ticks its
+siblings: acting on a notice and leaving its order behind is the bug being
+fixed, and a chain whose rows disagreed about being open would read as two
+cases in the table, the KPIs and the litigation hub.
+
+### A6. One batch write and one refresh per action
+
+The single-case path writes and refreshes on every call; a bulk action computes
+targets first, then persists the batch once and refreshes once.
+
+### A7. Eligibility has a single source
+
+`ui/gst_bulk_actions.py` decides which rows an action may change. Both the
+button state and the executed targets read it, so a disabled button cannot be
+out of step with what would run, and the rules test without Qt or a vault.
+
+### A8. "Mark replied" applies to open, unreplied notices only
+
+Orders are excluded (there is no reply to file), as are rows already replied or
+closed. Close reaches open rows only; reopen, closed rows only.
