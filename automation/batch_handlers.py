@@ -379,11 +379,15 @@ async def handle_filed_forms(page, pan, dob, year_specs, out_for_year, log_callb
 async def handle_e_proceedings(page, pan, dob, year_specs, out_for_year, log_callback, set_status,
                                 filing_scope="all", is_running=None, doc_delay=None) -> dict:
     """F-60 — e-Proceedings documents (notices/letters/orders + the client's
-    own submitted responses). NOT year-scoped: proceedings frequently show
-    "Assessment Year : Not Available" (confirmed live), so everything found
-    is downloaded in one pass into the FIRST selected year's client folder
-    under e-Proceedings/, and the same terminal status is recorded against
-    every selected year row so the grid/progress stay consistent."""
+    own submitted responses), for BOTH portal roles: the client's own (Self)
+    papers and those of the clients this login represents ("Of Other
+    PAN/TAN"). NOT year-scoped: proceedings frequently show "Assessment Year :
+    Not Available" (confirmed live), so everything found is downloaded in one
+    pass into the FIRST selected year's client folder under e-Proceedings/,
+    and the same terminal status is recorded against every selected year row
+    so the grid/progress stay consistent. Other-PAN papers live in
+    ``e-Proceedings/of-other-pan/<PAN>-<client>/`` and are filed under that
+    client in the e-Proceedings workspace."""
     await ensure_dashboard(page, log_callback)
 
     if not year_specs:
@@ -409,10 +413,11 @@ async def handle_e_proceedings(page, pan, dob, year_specs, out_for_year, log_cal
         return {"saved": []}
 
     if not saved and not ok:
-        # Nothing downloaded — no records or total failure; same label for
-        # every year row.
+        # Nothing downloaded — no records, no change, or total failure; same
+        # label for every year row.
+        quiet = ("No e-Proceedings" in msg or "No new e-Proceedings" in msg)
         for s in year_specs:
-            set_status(pan, s["ay_label"], f"⬜ e-Proceedings — {msg}" if "No e-Proceedings" in msg
+            set_status(pan, s["ay_label"], f"⬜ e-Proceedings — {msg}" if quiet
                        else f"❌ e-Proceedings Failed — {msg}")
         return {"saved": []}
 

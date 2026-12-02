@@ -9,6 +9,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from automation.downloader_e_proceedings import (
     _parse_proceeding_card_text,
     _parse_notices_page_text,
+    _parse_responses_page_text,
+    _parse_role_card,
+    _latest_submission,
+    _proc_page_count_text,
+    _other_pan_merge,
+    OTHER_PAN_FOLDER,
     _sanitize_name,
     _dedupe_path,
     _notice_key,
@@ -238,6 +244,268 @@ def test_diff_build_meta_merges_new_response_attachment():
                             {0: ["/tmp/r2.pdf"]}, old, "now")
     assert meta["notices"][0]["response_files"] == [
         "response-01/r1.pdf", "response-01/r2.pdf"]
+
+
+
+
+# --------------------------------------------------- Of Other PAN/TAN role
+
+OTHER_CARD = """Proceeding Name :
+Assessment Proceeding u/s 143(3)
+Assessment Year : 2025-26
+PAN
+AABCP1234F
+Name of Assessee
+SAMPLE TOOLS PRIVATE LIMITED
+1
+30-Nov-2026
+Open
+Proceeding Limitation Date : 31-Mar-2027
+Financial Year : 2024-25
+Applicable Act : Income Tax Act 1961
+View Notices/Orders (1)"""
+
+TDS_CARD = """Proceeding Name :
+Issue Letter
+Assessment Year :
+Not Available
+TAN
+ABCD12345E
+Name of Assessee
+Sample Pvt Ltd
+Financial Year : 2022-23"""
+
+
+def test_role_card_reads_pan_and_assessee():
+    info = _parse_role_card(OTHER_CARD)
+    assert info["pan"] == "AABCP1234F"
+    assert info["id_type"] == "PAN"
+    assert info["tan"] == ""
+    assert info["assessee_name"] == "SAMPLE TOOLS PRIVATE LIMITED"
+    assert info["financial_year"] == "2024-25"
+    assert info["limitation_date"] == "31-Mar-2027"
+    assert info["act"] == "Income Tax Act 1961"
+
+
+def test_role_card_reads_tan_and_missing_pan():
+    info = _parse_role_card(TDS_CARD)
+    assert info["pan"] == ""
+    assert info["tan"] == "ABCD12345E"
+    assert info["id_type"] == "TAN"
+    assert info["financial_year"] == "2022-23"
+    empty = _parse_role_card("Proceeding Name :\nIssue Letter")
+    assert empty["pan"] == "" and empty["id_type"] == ""
+
+
+def test_paginator_page_count():
+    assert _proc_page_count_text("Items per Page:\n10\n1 of 3 pages") == 3
+    assert _proc_page_count_text("1 of 0 pages") == 1
+    assert _proc_page_count_text("") == 1
+
+
+RESPONSE_PAGE = """View Response to Notice ID 100000000001
+Proceeding Name
+Issue Notice u/s 133
+Assessee Name
+SAMPLE TOOLS PRIVATE LIMITED
+Notice Section
+133(6)
+Responses
+Add New Response
+Response/Remarks
+We are unable to upload the ITR-V as demanded
+Response Submitted On
+01-Dec-2026
+Response Type
+Full
+Response Filed By
+Self
+Attachments
+ledger
+sample-a.pdf(260 KB)
+Acknowledgement
+Response/Remarks
+please find the attached reply
+Response Submitted On
+03-Dec-2026
+Response Type
+Partial
+Response Filed By
+Representative
+Attachments
+reply
+sample-b.pdf(63 KB)
+Acknowledgement"""
+
+
+def test_responses_page_parsing():
+    parsed = _parse_responses_page_text(RESPONSE_PAGE)
+    assert len(parsed) == 2
+    assert parsed[0]["remarks"] == "We are unable to upload the ITR-V as demanded"
+    assert parsed[0]["submitted_on"] == "01-Dec-2026"
+    assert parsed[0]["response_type"] == "Full"
+    assert parsed[0]["filed_by"] == "Self"
+    assert parsed[0]["attachments"] == [
+        {"label": "ledger", "filename": "sample-a.pdf", "size": "260 KB"}]
+    assert parsed[1]["attachments"][0]["filename"] == "sample-b.pdf"
+    assert _latest_submission(parsed) == "03-Dec-2026"
+    assert _parse_responses_page_text("View Response\nNo responses") == []
+    assert _latest_submission([]) == ""
+
+
+NOTICES_WITH_RESPONSE = """Notice/ Communication Reference ID : 100000000001
+133(6)
+Notice u/s
+ITBA/AST/S/133(6)/2026-27/1000000001(1)
+Document reference ID
+Description : [ITBA]Calling for Information u/s 133 of the Income Tax Act, 1961
+Issued On : 29-Nov-2026
+Response Due Date : 02-Dec-2026
+Last Response submitted On : 01-Dec-2026
+View Response
+Notice/Letter Pdf
+Notice/ Communication Reference ID : 100000000002
+142(1)
+Notice u/s
+ITBA/AST/S/142/2026-27/1000000002(1)
+Description : [ITBA]Calling for Information
+Issued On : 30-Nov-2026
+Submit Response
+Notice/Letter Pdf"""
+
+
+def test_notices_parse_response_dates():
+    notices = _parse_notices_page_text(NOTICES_WITH_RESPONSE)
+    assert len(notices) == 2
+    assert notices[0]["responded"] is True
+    assert notices[0]["response_submitted_on"] == "01-Dec-2026"
+    assert notices[0]["response_due"] == "02-Dec-2026"
+    assert notices[1]["responded"] is False
+    assert notices[1]["response_submitted_on"] == ""
+
+
+def test_meta_records_client_and_response_detail():
+    meta = _diff_build_meta(
+        {"name": "Assessment Proceeding u/s 143(3)", "ay": "2025-26",
+         "status": "Open", "pan": "AABCP1234F", "id_type": "PAN",
+         "assessee_name": "Sample Pvt Ltd", "role": "Of Other PAN/TAN",
+         "representative": "AABCP1235G"},
+        _parse_notices_page_text(NOTICES_WITH_RESPONSE),
+        {}, {}, {}, "2026-12-02 10:00:00",
+        responses_by_notice={0: _parse_responses_page_text(RESPONSE_PAGE)})
+    client = meta["client"]
+    assert client["pan"] == "AABCP1234F"
+    assert client["name"] == "Sample Pvt Ltd"
+    assert client["representative"] == "AABCP1235G"
+    first = meta["notices"][0]
+    assert first["response_submitted_on"] == "03-Dec-2026"
+    assert len(first["responses"]) == 2
+    assert first["responded"] is True
+    # A self proceeding (no PAN on the card) records no client block.
+    self_meta = _diff_build_meta(
+        {"name": "Issue Letter", "ay": "2023-24", "status": "Open",
+         "pan": "", "assessee_name": ""}, [], {}, {}, {}, "now")
+    assert self_meta["client"] == {}
+
+
+def test_diff_meta_keeps_recorded_response_date_when_cached():
+    old = {"notices": [dict(_notice("1", "d1"), index=1,
+                            response_files=["response-01/r.pdf"],
+                            response_submitted_on="01-Dec-2026",
+                            responses=[{"submitted_on": "01-Dec-2026"},
+                                       {"submitted_on": "03-Dec-2026"}])]}
+    meta = _diff_build_meta({"name": "P", "ay": "2020-21", "status": "Open"},
+                            [_notice("1", "d1")], {}, {}, old, "now")
+    entry = meta["notices"][0]
+    assert entry["response_submitted_on"] == "03-Dec-2026"
+    assert len(entry["responses"]) == 2
+
+
+def test_other_pan_index_lists_clients(tmp_path):
+    import json as _json
+
+    assert OTHER_PAN_FOLDER == "of-other-pan"
+    other_root = os.path.join(str(tmp_path), "e-Proceedings", OTHER_PAN_FOLDER)
+    client_dir = os.path.join(other_root, "AABCP1234F-Sample_Pvt_Ltd")
+    os.makedirs(os.path.join(client_dir, "01-Assessment_Proceeding"))
+    with open(os.path.join(client_dir, "_client.json"), "w", encoding="utf-8") as f:
+        _json.dump({"pan": "AABCP1234F", "id_type": "PAN",
+                    "name": "Sample Pvt Ltd"}, f)
+    with open(os.path.join(other_root, "_role.json"), "w", encoding="utf-8") as f:
+        _json.dump({"clients": [{"pan": "BBBBB0000B", "id_type": "PAN",
+                                 "name": "Gone Client", "proceedings": ["01-Old"]}]},
+                   f)
+    stamp = _other_pan_merge(other_root, ["AABCP1234F-Sample_Pvt_Ltd"],
+                             "AABCP1235G", "2026-12-02 10:00:00")
+    assert stamp == "2026-12-02 10:00:00"
+    with open(os.path.join(other_root, "_role.json"), encoding="utf-8") as f:
+        data = _json.load(f)
+    pans = [c["pan"] for c in data["clients"]]
+    assert "AABCP1234F" in pans
+    # a client whose proceedings the portal no longer lists is kept
+    assert "BBBBB0000B" in pans
+    mine = [c for c in data["clients"] if c["pan"] == "AABCP1234F"][0]
+    assert mine["proceedings"] == ["01-Assessment_Proceeding"]
+    assert data["representative"] == "AABCP1235G"
+
+
+def test_model_builds_other_pan_cases_under_client(tmp_path):
+    import json as _json
+
+    from ui.eproceedings_model import build_cases
+
+    root = str(tmp_path)
+    eproc = os.path.join(root, "AABCP1235G-Representative", "AY_2025_26",
+                         "e-Proceedings")
+    proc = os.path.join(eproc, OTHER_PAN_FOLDER, "AABCP1234F-Sample_Pvt_Ltd",
+                        "01-Assessment_Proceeding_u_s_143_3")
+    os.makedirs(proc)
+    meta = {
+        "proceeding": {"name": "Assessment Proceeding u/s 143(3)",
+                       "ay": "2025-26", "status": "Open"},
+        "client": {"pan": "AABCP1234F", "id_type": "PAN",
+                   "name": "Sample Pvt Ltd", "role": "Of Other PAN/TAN",
+                   "representative": "AABCP1235G"},
+        "downloaded_at": "2026-12-02 10:00:00",
+        "notices": [{
+            "index": 1, "ref_id": "100000000001",
+            "description": "Calling for Information u/s 133",
+            "issued_on": "29-Nov-2026", "response_due": "02-Dec-2026",
+            "responded": True, "response_submitted_on": "01-Dec-2026",
+            "responses": [{"submitted_on": "01-Dec-2026",
+                           "remarks": "reply filed",
+                           "response_type": "Full", "filed_by": "Self",
+                           "attachments": [{"label": "reply",
+                                            "filename": "sample.pdf",
+                                            "size": "1 KB"}]}],
+            "section": "133(6)", "viewed_by_ao": "", "is_order": False,
+            "files": ["notice-01/sample.pdf"],
+            "response_files": ["response-01/sample.pdf"],
+        }],
+        "orders": [], "hearings": [], "vc_requestable": False,
+    }
+    with open(os.path.join(proc, "_meta.json"), "w", encoding="utf-8") as f:
+        _json.dump(meta, f)
+    own = os.path.join(eproc, "01-Issue_Letter")
+    os.makedirs(own)
+    with open(os.path.join(own, "_meta.json"), "w", encoding="utf-8") as f:
+        _json.dump({"proceeding": {"name": "Issue Letter", "ay": "2023-24",
+                                   "status": "Open"}, "notices": [],
+                    "orders": []}, f)
+
+    cases = build_cases(root, [{"pan": "AABCP1234F", "name": "Sample Pvt Ltd"}])
+    pans = {c.pan for c in cases}
+    assert "AABCP1234F" in pans and "AABCP1235G" in pans
+    other = [c for c in cases if c.pan == "AABCP1234F"][0]
+    assert other.name == "Sample Pvt Ltd"
+    assert len(cases) == 2  # the of-other-pan folder is not itself a case
+    notice = [d for d in other.docs if d.kind != "reply"][0]
+    assert notice.responded is True
+    assert notice.responded_on == "01-Dec-2026"
+    assert notice.responses[0]["remarks"] == "reply filed"
+    reply = [d for d in other.docs if d.kind == "reply"][0]
+    assert reply.issued == "01-Dec-2026"
+    assert reply.responded_on == "01-Dec-2026"
 
 
 # --------------------------------------------------- real captured fixtures

@@ -341,6 +341,9 @@ class EprocTimeline(QScrollArea):
             target = _lookup(self._case, doc.parent)
             short = _short(target.title if target else doc.parent)
             pieces.append(f"Reply to {_link(doc.parent, short)}")
+            submitted = getattr(doc, "responded_on", "") or doc.issued
+            if submitted:
+                pieces.append(f"Submitted {submitted}")
             if doc.viewed_by_ao:
                 pieces.append(f"Viewed by AO {doc.viewed_by_ao}")
 

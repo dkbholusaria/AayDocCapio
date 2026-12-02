@@ -79,6 +79,19 @@ _EPROC_HASH = "#/dashboard/eProceedings"
 _VIEW_NOTICES_HASH = "#/dashboard/eProceedings/viewNotices"
 _STEPPER_STATES = ("error", "done", "edit", "number")
 
+# e-Proceedings role toggle: "Self" (the logged-in PAN's own proceedings) and
+# "Of Other PAN/TAN" (proceedings the logged-in user is the AUTHORISED
+# REPRESENTATIVE for — e.g. a CA's clients). The two lists are disjoint, so
+# both roles must be read for a CA's whole book to be tracked.
+_ROLE_SELF = "Self"
+_ROLE_OTHER = "Of Other PAN/TAN"
+# Folder that keeps other-PAN activity apart from the client's own papers.
+OTHER_PAN_FOLDER = "of-other-pan"
+_OTHER_ROLE_MARKER = "_role.json"
+
+_PAN_RE = re.compile(r"\b([A-Z]{5}[0-9]{4}[A-Z])\b")
+_TAN_RE = re.compile(r"\b([A-Z]{4}[0-9]{5}[A-Z])\b")
+
 
 def _sanitize_name(raw: str, fallback: str = "document") -> str:
     """Make a portal filename/label safe for the filesystem (names arrive
@@ -225,7 +238,12 @@ async def _close_order_modal(page: Page, timeout: float = 6.0) -> None:
 async def _activate_eproc_tab(page: Page, tab_label: str, step) -> bool:
     """Switch to an e-Proceedings tab, clearing lingering overlays before each
     attempt. Falls back to a JS click when Playwright's click keeps being
-    intercepted. Returns True when the tab was activated."""
+    intercepted. Returns True when the tab was activated.
+
+    The JS fallback reports a click as success even when the click changed
+    nothing, so after it the tab's own selected state (aria-selected) is
+    checked and a re-click is attempted before giving up."""
+    last_error = ""
     for attempt in range(1, 4):
         await _close_blocking_overlays(page)
         try:
@@ -234,29 +252,247 @@ async def _activate_eproc_tab(page: Page, tab_label: str, step) -> bool:
             step(f"Opened tab '{tab_label}' (attempt {attempt})")
             return True
         except Exception as e:
-            step(f"[Warning] Tab '{tab_label}' click attempt {attempt} failed: {e}")
+            last_error = str(e).splitlines()[0][:160]
+            step(f"[Warning] Tab '{tab_label}' click attempt {attempt} failed: {last_error}")
             if attempt < 3:
                 await asyncio.sleep(2)
+
+    for _ in range(2):
+        try:
+            clicked = await page.evaluate(
+                """(label) => {
+                const tab = [...document.querySelectorAll('.mat-mdc-tab')]
+                    .find(t => (t.innerText || '').includes(label));
+                if (!tab) return false;
+                tab.click();
+                return true;
+            }""",
+                tab_label,
+            )
+        except Exception as e:
+            step(f"[Warning] JS tab click for '{tab_label}' failed: {e}")
+            return False
+        if not clicked:
+            step(f"[Warning] Tab '{tab_label}' is not on screen")
+            return False
+        await asyncio.sleep(2)
+        try:
+            selected = await page.evaluate(
+                """(label) => {
+                const tab = [...document.querySelectorAll('.mat-mdc-tab')]
+                    .find(t => (t.innerText || '').includes(label));
+                if (!tab) return false;
+                if (tab.getAttribute('aria-selected') === 'true') return true;
+                return !!tab.querySelector('[aria-selected="true"]');
+            }""",
+                tab_label,
+            )
+        except Exception:
+            selected = True
+        if selected:
+            step(f"Opened tab '{tab_label}' via JS fallback")
+            return True
+        step(f"[Warning] Tab '{tab_label}' JS click did not select the tab")
+        await asyncio.sleep(2)
+    step(f"[Warning] Could not open tab '{tab_label}'")
+    return False
+
+
+async def _role_toggle_state(page: Page) -> dict:
+    """Read the e-Proceedings role toggle ("Self" / "Of Other PAN/TAN").
+
+    Returns ``{"present": bool, "self": bool, "other": bool}`` where the two
+    flags say whether that role is currently SELECTED. Each toggle is a
+    ``mat-button-toggle`` whose inner ``<button class="mat-button-toggle-button">``
+    carries ``aria-checked`` (confirmed live 2026-12-02)."""
     try:
-        clicked = await page.evaluate(
-            """(label) => {
-            const tabs = [...document.querySelectorAll('.mat-mdc-tab')];
-            const tab = tabs.find(t => (t.innerText || '').includes(label));
-            if (!tab) return false;
-            tab.click();
-            return true;
-        }""",
-            tab_label,
+        raw = await page.evaluate(
+            """() => {
+            const out = {present: false, self: false, other: false};
+            for (const b of document.querySelectorAll(
+                    'button.mat-button-toggle-button, .mat-button-toggle-button')) {
+                const t = (b.innerText || '').trim();
+                const on = b.getAttribute('aria-checked') === 'true'
+                    || !!b.parentElement.querySelector('.mat-button-toggle-checked');
+                if (t === 'Self') { out.present = true; out.self = out.self || on; }
+                else if (/Other\\s*PAN/i.test(t)) { out.present = true; out.other = out.other || on; }
+            }
+            return out;
+        }"""
         )
-    except Exception as e:
-        step(f"[Warning] JS tab click for '{tab_label}' failed: {e}")
+        return raw or {"present": False, "self": False, "other": False}
+    except Exception:
+        return {"present": False, "self": False, "other": False}
+
+
+async def _select_eproc_role(page: Page, role: str, step) -> bool:
+    """Select the e-Proceedings role toggle (``Self`` or ``Of Other PAN/TAN``)
+    and confirm it took effect. Returns True when that role is selected (or
+    the toggle is absent and ``Self`` was asked for — older portal layouts)."""
+    target = "Self" if role == _ROLE_SELF else r"Other\s*PAN"
+    key = "self" if role == _ROLE_SELF else "other"
+    state = await _role_toggle_state(page)
+    if not state.get("present"):
+        if role == _ROLE_SELF:
+            step("Role toggle not on screen — assuming Self")
+            return True
+        step("[Warning] Role toggle not found — cannot open 'Of Other PAN/TAN'")
         return False
-    ok = bool(clicked)
-    if ok:
-        step(f"Opened tab '{tab_label}' via JS fallback")
-    else:
-        step(f"[Warning] Could not open tab '{tab_label}'")
-    return ok
+    if state.get(key):
+        step(f"Role already '{role}'")
+        return True
+    clicked = False
+    for _ in range(3):
+        await _close_blocking_overlays(page)
+        try:
+            loc = page.locator(
+                f"button.mat-button-toggle-button:has-text('{role}')").first
+            await loc.click(timeout=12000)
+            clicked = True
+        except Exception:
+            try:
+                await page.evaluate(
+                    """(sel) => {
+                    const re = new RegExp(sel);
+                    const b = [...document.querySelectorAll(
+                        'button.mat-button-toggle-button, .mat-button-toggle-button')]
+                        .find(x => re.test((x.innerText || '').trim()));
+                    if (b) b.click();
+                }""",
+                    target,
+                )
+                clicked = True
+            except Exception as e:
+                step(f"[Warning] Role '{role}' click failed: {e}")
+        await asyncio.sleep(4)
+        state = await _role_toggle_state(page)
+        if state.get(key):
+            step(f"Role switched to '{role}'")
+            return True
+        step(f"[Warning] Role '{role}' not selected yet (clicked={clicked})")
+        await asyncio.sleep(2)
+    step(f"[Warning] Could not switch the e-Proceedings role to '{role}'")
+    return False
+
+
+def _parse_role_card(raw: str) -> dict:
+    """Pull the client identity off an e-Proceedings proceeding card. Pure
+    function (unit-testable). Cards look like (confirmed live 2026-12-02)::
+
+        Proceeding Name :
+        Assessment Proceeding u/s 143(3)
+        Assessment Year : 2025-26
+        PAN
+        AABCP1234F
+        Name of Assessee
+        SAMPLE TOOLS PRIVATE LIMITED
+        ...
+        Proceeding Limitation Date : 31-Mar-2027
+        Financial Year : 2024-25
+        Applicable Act : Income Tax Act 1961
+
+    ``pan`` is "" when the card carries no PAN/TAN; ``id_type`` is "PAN" or
+    "TAN" accordingly."""
+    text = raw or ""
+    pans = _PAN_RE.findall(text)
+    tans = _TAN_RE.findall(text)
+    return {
+        "pan": pans[0] if pans else "",
+        "tan": tans[0] if tans else "",
+        "id_type": "PAN" if pans else ("TAN" if tans else ""),
+        "assessee_name": _card_assessee_name(text),
+        "financial_year": _card_field(text, "Financial Year"),
+        "limitation_date": _card_field(text, "Proceeding Limitation Date"),
+        "act": _card_field(text, "Applicable Act"),
+    }
+
+
+def _card_field(text: str, label: str) -> str:
+    """Value of a ``Label : value`` / ``Label`` + next-line card field."""
+    match = re.search(rf"{re.escape(label)}\s*:?\s*[ \t]*([^\n]*)", text)
+    if not match:
+        return ""
+    value = match.group(1).strip()
+    if value and value != ":":
+        return value
+    tail = [ln.strip() for ln in text[match.end():].splitlines() if ln.strip()]
+    return tail[0] if tail else ""
+
+
+def _card_assessee_name(text: str) -> str:
+    """Assessee name printed under the ``Name of Assessee`` label."""
+    match = re.search(r"Name of Assessee\s*:?\s*\n?\s*([^\n]+)", text)
+    return match.group(1).strip() if match else ""
+
+
+def _safe_id_dir(kind: str, ident: str, name: str = "") -> str:
+    """Filesystem name for an other-PAN client folder — ``<ID>-<name>``, the
+    same layout as the app's own client folders (so the e-Proceedings
+    workspace reads the PAN/TAN straight from the folder name)."""
+    ident = _sanitize_name(ident, "UNKNOWN").upper()
+    label = _sanitize_name(name, ident) or ident
+    return f"{ident}-{label}"
+
+
+def _other_pan_merge(download_root: str, client_dirs: list[str], pan: str,
+                     downloaded_at: str) -> str:
+    """Merge every other-PAN client's ``_client.json`` into one index in
+    ``download_root`` so the UI can list tracked other-PAN clients without
+    re-walking the tree. Pure function (unit-testable). Clients are keyed by
+    PAN with the proceeding folder names they own; entries seen in an earlier
+    run are kept when the portal no longer lists them (the portal hides
+    closed matters). Returns the timestamp written."""
+    path = os.path.join(download_root, _OTHER_ROLE_MARKER)
+    old: dict = {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            old = data
+    except (OSError, ValueError):
+        old = {}
+
+    by_pan: dict[str, dict] = {}
+    for entry in old.get("clients") or []:
+        if isinstance(entry, dict) and entry.get("pan"):
+            by_pan[entry["pan"]] = dict(entry)
+
+    for name in client_dirs:
+        try:
+            with open(os.path.join(download_root, name, "_client.json"),
+                      "r", encoding="utf-8") as f:
+                client = json.load(f)
+        except (OSError, ValueError):
+            client = {}
+        ident = (client.get("pan") or client.get("tan")
+                 or name.split("-", 1)[-1]).upper()
+        entry = by_pan.setdefault(ident, {
+            "pan": ident, "id_type": client.get("id_type") or "PAN",
+            "name": client.get("name") or "", "proceedings": [],
+        })
+        if client.get("name"):
+            entry["name"] = client["name"]
+        entry["id_type"] = client.get("id_type") or entry.get("id_type") or "PAN"
+        try:
+            folders = sorted(
+                d for d in os.listdir(os.path.join(download_root, name))
+                if os.path.isdir(os.path.join(download_root, name, d)))
+        except OSError:
+            folders = []
+        entry["proceedings"] = folders
+        entry["updated_at"] = downloaded_at
+        by_pan[ident] = entry
+
+    payload = {
+        "role": _ROLE_OTHER,
+        "representative": pan,
+        "updated_at": downloaded_at,
+        "clients": sorted(by_pan.values(),
+                          key=lambda c: (c.get("name") or "", c.get("pan") or "")),
+    }
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+    return downloaded_at
 
 
 async def _open_proceeding_notices(page: Page, index: int, step) -> bool:
@@ -318,7 +554,12 @@ async def navigate_to_e_proceedings(page: Page, log_callback) -> Page:
 
     # The hover menu needs its item clicked as a BUTTON — confirmed live that
     # clicking the inner <span> leaves the dashboard unchanged.
-    pa_btn = page.locator("a:has-text('Pending Actions')").first
+    pa_btn = page.locator(
+        "a:has-text('Pending Actions'), li:has-text('Pending Actions'), "
+        "span:has-text('Pending Actions')"
+    ).first
+    if not await pa_btn.count():
+        raise RuntimeError("'Pending Actions' menu not on screen")
     await pa_btn.hover(timeout=30000)
     await asyncio.sleep(2)
 
@@ -326,31 +567,51 @@ async def navigate_to_e_proceedings(page: Page, log_callback) -> Page:
         ".cdk-overlay-pane button:has-text('e-Proceedings'), "
         ".cdk-overlay-pane [role='menuitem']:has-text('e-Proceedings')"
     ).first
-    await item.wait_for(state="visible", timeout=15000)
-    before_url = page.url
     try:
-        await item.click(timeout=10000)
+        await item.wait_for(state="visible", timeout=15000)
     except Exception:
-        # Overlay can be intercepted by a stale backdrop — retry via JS on
-        # the <button> ancestor (the span itself does nothing).
-        step("Direct click failed — retrying via JS on button ancestor")
-        await page.evaluate(
-            """() => {
-            const els = [...document.querySelectorAll('.cdk-overlay-pane *')];
-            const t = els.find(e => (e.innerText || '').trim() === 'e-Proceedings'
-                                    && e.children.length === 0);
-            if (!t) return;
-            let p = t;
-            while (p && p.tagName !== 'BUTTON' && p.tagName !== 'A'
-                   && !(p.getAttribute && p.getAttribute('role') === 'menuitem')) {
-                p = p.parentElement;
-            }
-            (p || t).click();
-        }"""
-        )
-    await asyncio.sleep(3)
-    if page.url == before_url and _EPROC_HASH not in page.url:
-        await asyncio.sleep(5)  # SPA routing can lag a beat — give it once more
+        # Some sessions only open the menu on click, not hover.
+        step("Hover menu did not appear — trying a click on 'Pending Actions'")
+        try:
+            await pa_btn.click(timeout=8000)
+            await asyncio.sleep(2)
+        except Exception:
+            pass
+        await item.wait_for(state="visible", timeout=15000)
+    for _ in range(3):
+        try:
+            await item.click(timeout=10000)
+        except Exception:
+            # Overlay can be intercepted by a stale backdrop — retry via JS on
+            # the <button> ancestor (the span itself does nothing).
+            step("Direct click failed — retrying via JS on button ancestor")
+            await page.evaluate(
+                """() => {
+                const els = [...document.querySelectorAll('.cdk-overlay-pane *')];
+                const t = els.find(e => (e.innerText || '').trim() === 'e-Proceedings'
+                                        && e.children.length === 0);
+                if (!t) return;
+                let p = t;
+                while (p && p.tagName !== 'BUTTON' && p.tagName !== 'A'
+                       && !(p.getAttribute && p.getAttribute('role') === 'menuitem')) {
+                    p = p.parentElement;
+                }
+                (p || t).click();
+            }"""
+            )
+        await asyncio.sleep(4)
+        if _EPROC_HASH in page.url:
+            break
+        await asyncio.sleep(5)
+        if _EPROC_HASH in page.url:
+            break
+        step(f"[Warning] e-Proceedings not open yet (on {page.url.split('#')[-1]}) — retrying")
+        try:
+            await pa_btn.hover(timeout=15000)
+            await asyncio.sleep(2)
+            await item.wait_for(state="visible", timeout=10000)
+        except Exception:
+            break
     if _EPROC_HASH not in page.url:
         raise RuntimeError(
             f"e-Proceedings did not open (still on {page.url.split('#')[-1]})")
@@ -416,7 +677,10 @@ def _parse_notices_page_text(raw: str) -> list[dict]:
         (e.g. "250\\nNotice u/s", "142(1)\\nNotice u/s");
       - 'View Response' button => client HAS responded, 'Submit Response'
         => not yet;
-      - 'Response viewed by AO on : <date>' when the AO has seen it."""
+      - 'Response viewed by AO on : <date>' when the AO has seen it;
+      - 'Last Response submitted On : <date>' behind a hidden wrapper on
+        responded notices (confirmed live 2026-12-02) — the date the client
+        filed the reply; 'Responded' is True unless marked 'Not Responded'."""
     notices: list[dict] = []
     blocks = re.split(r"Notices?/?\s*Communication Reference ID\s*:\s*", raw)[1:]
     for block in blocks:
@@ -427,18 +691,116 @@ def _parse_notices_page_text(raw: str) -> list[dict]:
         sec_m = re.search(r"\n(\d{1,4}[A-Z]?(?:\([0-9A-Za-z]+\))?)\nNotice u/s",
                           block)
         ao_m = re.search(r"Response viewed by AO on\s*:\s*([^\n]+)", block)
+        last_m = re.search(r"Last Response submitted On\s*:\s*([^\n]+)", block)
         description = desc_m.group(1).strip() if desc_m else ""
+        responded = "View Response" in block
+        if "Not Responded" in block:
+            responded = False
         notices.append({
             "ref_id": ref,
             "description": description,
             "issued_on": issued_m.group(1).strip() if issued_m else "",
             "response_due": due_m.group(1).strip() if due_m else "",
-            "responded": "View Response" in block,
+            "responded": responded,
+            "response_submitted_on": last_m.group(1).strip() if last_m else "",
             "section": sec_m.group(1) if sec_m else "",
             "viewed_by_ao": ao_m.group(1).strip() if ao_m else "",
             "is_order": "order" in description.lower(),
         })
     return notices
+
+
+_RESPONSE_SUBMITTED_RE = re.compile(
+    r"Response Submitted On\s*:?\s*\n?\s*([^\n]*)")
+_RESPONSE_TYPE_RE = re.compile(r"Response Type\s*:?\s*\n?\s*([^\n]*)")
+_RESPONSE_BY_RE = re.compile(r"Response Filed By\s*:?\s*\n?\s*([^\n]*)")
+_ATTACHMENT_FILE_RE = re.compile(
+    r"\.(pdf|jpg|jpeg|png|zip|xlsx|docx?|txt)\b", re.IGNORECASE)
+
+
+def _parse_responses_page_text(raw: str) -> list[dict]:
+    """Split the View Response page's innerText into one entry per reply the
+    client filed against a notice. Pure function (unit-testable).
+
+    The page (``#/dashboard/eProceedings/viewNotices/viewResponse``) shows the
+    notice header, then 'Responses', then one card per reply (confirmed live
+    2026-12-02)::
+
+        Response/Remarks
+        please find the attached reply and supporting documents
+        Response Submitted On
+        01-Dec-2026
+        Response Type
+        Full
+        Response Filed By
+        Self
+        Attachments
+        ledger
+        <file>.pdf(260 KB)
+        Acknowledgement
+
+    Entries carry the remarks, the submission date, the response type
+    (Full / Partial), who filed it, whether an acknowledgement is offered,
+    and the attachments as ``{"label", "filename", "size"}``. The
+    'Add New Response' button is not a card and is ignored."""
+    responses: list[dict] = []
+    for chunk in re.split(r"Response/Remarks\s*:?\s*", raw or "")[1:]:
+        submit_m = _RESPONSE_SUBMITTED_RE.search(chunk)
+        if not submit_m:
+            continue  # no submission stamp -> draft/empty block, not a reply
+        head = chunk[:submit_m.start()]
+        remarks = " ".join(
+            ln.strip() for ln in head.splitlines()
+            if ln.strip() and not ln.strip().endswith(":")).strip()
+        submitted = submit_m.group(1).strip()
+        tail = chunk[submit_m.end():]
+        type_m = _RESPONSE_TYPE_RE.search(tail)
+        by_m = _RESPONSE_BY_RE.search(tail)
+        attachments: list[dict] = []
+        attach_m = re.search(
+            r"Attachments\s*:?\s*\n([\s\S]*?)(?:\n\s*Acknowledgement|\Z)", tail)
+        if attach_m:
+            label = ""
+            for line in attach_m.group(1).splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                if _ATTACHMENT_FILE_RE.search(line):
+                    name, _, size = line.partition("(")
+                    attachments.append({"label": label,
+                                        "filename": name.strip(),
+                                        "size": size.strip(" ()")})
+                    label = ""
+                else:
+                    label = line
+        responses.append({
+            "remarks": remarks,
+            "submitted_on": submitted,
+            "response_type": type_m.group(1).strip() if type_m else "",
+            "filed_by": by_m.group(1).strip() if by_m else "",
+            "acknowledged": bool(re.search(r"Acknowledgement", tail)),
+            "attachments": attachments,
+        })
+    return responses
+
+
+def _latest_submission(responses: list[dict]) -> str:
+    """Latest 'Response Submitted On' across a notice's replies (portal
+    display format ``DD-Mon-YYYY`` kept), or '' when none is known."""
+    best, best_key = "", None
+    for item in responses or []:
+        if not isinstance(item, dict):
+            continue
+        value = (item.get("submitted_on") or "").strip()
+        if not re.match(r"^\d{1,2}-\w{3}-\d{4}$", value):
+            continue
+        try:
+            key = datetime.strptime(value, "%d-%b-%Y")
+        except ValueError:
+            continue
+        if best_key is None or key > best_key:
+            best, best_key = value, key
+    return best
 
 
 def _notice_key(notice: dict) -> str:
@@ -900,13 +1262,15 @@ def _diff_build_meta(proc_meta: dict, notices: list[dict],
                      old_meta: dict, downloaded_at: str,
                      orders: list[dict] | None = None,
                      hearings: list[dict] | None = None,
-                     vc_requestable: bool = False) -> dict:
+                     vc_requestable: bool = False,
+                     responses_by_notice: dict[int, list[dict]] | None = None) -> dict:
     """Build `_meta.json` by merging the portal's CURRENT notice list with the
     previous run's meta. Only entries whose ref_id/issued_on are new (or whose
     files vanished) carry freshly downloaded paths; already-synced entries
     reuse their old files. Old entries no longer shown by the portal are
     preserved (the portal hides history; local documents are not deleted)."""
     old_by_key = _meta_entries_by_key(old_meta)
+    responses_by_notice = responses_by_notice or {}
     entries: list[dict] = []
     used: set[str] = set()
 
@@ -923,6 +1287,7 @@ def _diff_build_meta(proc_meta: dict, notices: list[dict],
             resp,
             [f"response-{k + 1:02d}/{os.path.basename(p)}"
              for p in response_files.get(k, [])])
+        responses = responses_by_notice.get(k) or (old or {}).get("responses", [])
         entries.append({
             "index": k + 1,
             "ref_id": src.get("ref_id", ""),
@@ -930,6 +1295,10 @@ def _diff_build_meta(proc_meta: dict, notices: list[dict],
             "issued_on": src.get("issued_on", ""),
             "response_due": src.get("response_due", ""),
             "responded": bool(src.get("responded", False)),
+            "response_submitted_on": (_latest_submission(responses)
+                                      or src.get("response_submitted_on")
+                                      or (old or {}).get("response_submitted_on", "")),
+            "responses": responses,
             "section": src.get("section", ""),
             "viewed_by_ao": src.get("viewed_by_ao", ""),
             "is_order": bool(src.get("is_order", False)),
@@ -1000,6 +1369,7 @@ def _diff_build_meta(proc_meta: dict, notices: list[dict],
             "ay": proc_meta.get("ay", ""),
             "status": status,
         },
+        "client": _client_block(proc_meta),
         "closed": closed,
         "downloaded_at": downloaded_at,
         "notices": entries,
@@ -1009,31 +1379,54 @@ def _diff_build_meta(proc_meta: dict, notices: list[dict],
     }
 
 
+def _client_block(proc_meta: dict) -> dict:
+    """The client a proceeding belongs to, when it is not the logged-in PAN
+    (other-PAN role): {'pan', 'id_type', 'name', 'role', 'representative'}.
+    Empty dict for the client's own (Self) proceedings, so older meta files
+    and self proceedings are unaffected."""
+    pan = (proc_meta.get("pan") or "").upper()
+    if not pan:
+        return {}
+    return {
+        "pan": pan,
+        "id_type": proc_meta.get("id_type") or "PAN",
+        "name": proc_meta.get("assessee_name") or "",
+        "role": proc_meta.get("role") or _ROLE_OTHER,
+        "representative": (proc_meta.get("representative") or "").upper(),
+    }
+
+
 def _build_proc_meta(proc_meta: dict, notices: list[dict],
                      notice_files: dict[int, list[str]],
                      response_files: dict[int, list[str]],
                      downloaded_at: str,
                      orders: list[dict] | None = None,
                      hearings: list[dict] | None = None,
-                     vc_requestable: bool = False) -> dict:
+                     vc_requestable: bool = False,
+                     responses_by_notice: dict[int, list[dict]] | None = None) -> dict:
     """Assemble the per-proceeding `_meta.json` payload. Pure function
     (unit-testable). notice_files/response_files map the download loop
     index k (0-based) to that notice's saved basenames; notice k falls
     back to {} when the portal rendered fewer parseable blocks than
     downloadable buttons. File paths are stored relative to the
     proceeding dir ('notice-NN/<file>', 'response-NN/<file>')."""
+    responses_by_notice = responses_by_notice or {}
     entries: list[dict] = []
     indices = sorted(set(notice_files) | set(response_files)
-                     | set(range(len(notices))))
+                     | set(responses_by_notice) | set(range(len(notices))))
     for k in indices:
         src = notices[k] if k < len(notices) else {}
+        responses = responses_by_notice.get(k, [])
         entry = {
             "index": k + 1,
             "ref_id": src.get("ref_id", ""),
             "description": src.get("description", ""),
             "issued_on": src.get("issued_on", ""),
             "response_due": src.get("response_due", ""),
-            "responded": bool(src.get("responded", False)),
+            "responded": bool(src.get("responded", False) or responses),
+            "response_submitted_on": (_latest_submission(responses)
+                                      or src.get("response_submitted_on", "")),
+            "responses": responses,
             "section": src.get("section", ""),
             "viewed_by_ao": src.get("viewed_by_ao", ""),
             "is_order": bool(src.get("is_order", False)),
@@ -1052,6 +1445,7 @@ def _build_proc_meta(proc_meta: dict, notices: list[dict],
             "ay": proc_meta.get("ay", ""),
             "status": status,
         },
+        "client": _client_block(proc_meta),
         "closed": has_order or "clos" in (status or "").lower(),
         "downloaded_at": downloaded_at,
         "notices": entries,
@@ -1101,19 +1495,84 @@ async def _read_proceedings_on_active_tab(page: Page, step) -> list[dict]:
                 ay: ayM ? ayM[1].trim() : '',
                 status: statusM ? statusM[1].trim() : '',
                 order_buttons: orderBtns,
+                text: (card.innerText || '').trim(),
             });
         }
         return out;
     }"""
     )
-    return [
-        {"button_index": c.get("button_index", i),
-         "card_index": c.get("card_index", -1),
-         "name": c.get("name", ""),
-         "ay": c.get("ay", ""), "status": c.get("status", ""),
-         "order_buttons": c.get("order_buttons", [])}
-        for i, c in enumerate(cards)
-    ]
+    out: list[dict] = []
+    for i, c in enumerate(cards or []):
+        ident = _parse_role_card(c.get("text") or "")
+        out.append({
+            "button_index": c.get("button_index", i),
+            "card_index": c.get("card_index", -1),
+            "name": c.get("name", ""),
+            "ay": c.get("ay", ""), "status": c.get("status", ""),
+            "order_buttons": c.get("order_buttons", []),
+            "pan": ident["pan"], "tan": ident["tan"],
+            "id_type": ident["id_type"],
+            "assessee_name": ident["assessee_name"],
+            "financial_year": ident["financial_year"],
+            "limitation_date": ident["limitation_date"],
+            "act": ident["act"],
+        })
+    return out
+
+
+def _proc_page_count_text(raw: str) -> int:
+    """Pages in a mat-paginator's range label ('1 of 3 pages' -> 3)."""
+    match = re.search(r"of\s+(\d+)\s+pages?", raw or "")
+    return max(1, int(match.group(1))) if match else 1
+
+
+async def _proc_page_count(page: Page) -> int:
+    """Number of pages in the proceeding list's paginator (1 when absent)."""
+    try:
+        raw = await page.evaluate(
+            """() => {
+            const el = document.querySelector(
+                '.mat-mdc-paginator-range-label, .mat-paginator-range-label');
+            return el ? (el.innerText || '') : '';
+        }"""
+        )
+        return _proc_page_count_text(raw)
+    except Exception:
+        return 1
+
+
+async def _paginator_move(page: Page, cls: str) -> bool:
+    """Click one mat-paginator navigation button (first/next/prev/last).
+    Returns False when it is absent or disabled at an end."""
+    try:
+        btn = page.locator(f"button.mat-mdc-paginator-navigation-{cls}").first
+        if not await btn.count():
+            return False
+        if (await btn.get_attribute("aria-disabled")) == "true":
+            return False
+        await btn.click(timeout=8000)
+        await asyncio.sleep(3)
+        return True
+    except Exception:
+        return False
+
+
+async def _goto_proc_page(page: Page, page_no: int, step) -> bool:
+    """Move the proceeding list's paginator to ``page_no`` (1-based).
+
+    Always rewinds to the first page first: after a proceeding is opened and
+    closed the SPA may return to page 1, so absolute navigation is the only
+    reliable way to hit the same page twice. Returns True when the requested
+    page is showing."""
+    if page_no <= 1:
+        await _paginator_move(page, "first")
+        return True
+    await _paginator_move(page, "first")
+    for _ in range(page_no - 1):
+        if not await _paginator_move(page, "next"):
+            step(f"[Warning] Paginator could not reach page {page_no}")
+            return False
+    return True
 
 
 async def _download_attachments_on_page(page: Page, step, save_dir: str, tag: str,
@@ -1619,6 +2078,7 @@ async def _process_proceeding(page: Page, button_index: int, proc_meta: dict,
     skipped = 0
     notice_files: dict[int, list[str]] = {}
     response_files: dict[int, list[str]] = {}
+    responses_by_notice: dict[int, list[dict]] = {}
     proc_label = _sanitize_name(proc_meta.get("name") or f"Proceeding {button_index + 1}")
     proc_dir = os.path.join(download_root, f"{button_index + 1:02d}-{proc_label}")
     os.makedirs(proc_dir, exist_ok=True)
@@ -1652,10 +2112,32 @@ async def _process_proceeding(page: Page, button_index: int, proc_meta: dict,
     if order_entries:
         step(f"Orders on this proceeding: {len(order_entries)}")
 
-    if not await _open_proceeding_notices(page, button_index, step):
+    opened = await _open_proceeding_notices(page, button_index, step)
+    for attempt in range(1, 4):
+        if opened:
+            break
+        await _close_blocking_overlays(page)
+        try:
+            btn = page.locator("button:has-text('View Notices/Orders')").nth(button_index)
+            await btn.click(timeout=15000)
+            await asyncio.sleep(4)
+            if _VIEW_NOTICES_HASH in page.url:
+                opened = True
+                break
+            # The click landed but the Notices SPA did not route — close any
+            # popup it opened and try again before declaring the card broken.
+            step(f"[Warning] Proceeding {button_index + 1} did not open the "
+                 f"notices page (on {page.url.split('#')[-1]}) — retrying")
+            await _dismiss_portal_popups(page, step)
+            await _close_blocking_overlays(page)
+        except Exception as e:
+            step(f"[Warning] Could not open proceeding {button_index + 1} "
+                 f"(attempt {attempt}): {e}")
+            await asyncio.sleep(2)
+    if not opened:
         return saved, warns + [f"{proc_label}: could not open"], skipped, {
             "orders": order_entries}
-    await asyncio.sleep(5)
+    await asyncio.sleep(3)
     await _dismiss_portal_popups(page, step)
     await _close_extra_pages(page)
 
@@ -1771,15 +2253,25 @@ async def _process_proceeding(page: Page, button_index: int, proc_meta: dict,
     n_vr = await vr_btns.count()
     step(f"View Response buttons: {n_vr}")
     responded_indices = [i for i, n in enumerate(notices) if n.get("responded")]
+    old_by_key = _meta_entries_by_key(old_meta)
     for j in range(n_vr):
         notice_index = (responded_indices[j]
                         if j < len(responded_indices) else j)
         key = (_notice_key(notices[notice_index])
                if notice_index < len(notices) else "")
-        if key and key in synced_responses:
+        old_entry = old_by_key.get(key) if key else None
+        # A notice whose reply, submission date and detail are already
+        # recorded is complete: skip the page. A recorded notice with files
+        # but no submission date still needs one visit to read the date and
+        # per-reply detail — its files then come from cache.
+        if (key and key in synced_responses and old_entry
+                and old_entry.get("response_submitted_on")):
             step(f"Cached (unchanged): response {j + 1} [{key}]")
             skipped += 1
+            responses_by_notice[notice_index] = list(
+                old_entry.get("responses") or [])
             continue
+        files_cached = bool(key and key in synced_responses)
         try:
             await vr_btns.nth(j).click(timeout=15000)
         except Exception as e:
@@ -1791,18 +2283,43 @@ async def _process_proceeding(page: Page, button_index: int, proc_meta: dict,
         try:
             await viewer.wait_for_selector(
                 "span.hyperLink, button[aria-label='Download Acknowledgement'], "
-                ".subtitle2.fileName",
+                "Response/Remarks",
                 state="visible", timeout=10000)
         except Exception:
             pass  # keep going — the download loop logs what it finds
-        resp_dir = os.path.join(proc_dir, f"response-{notice_index + 1:02d}")
-        got = await _download_attachments_on_page(viewer, step, resp_dir,
-                                                  f"{proc_label}-response{notice_index + 1}",
-                                                  before_download=before_download)
-        saved.extend(got)
-        # The mapped notice index may exceed the parsed blocks (portal data
-        # gaps) — the meta builder guards unmapped indices, keep the files.
-        response_files[notice_index] = list(got)
+        # Who replied, when, with what remarks, and which attachments — the
+        # page carries all of it above the attachment list.
+        try:
+            resp_text = await viewer.inner_text("body")
+        except Exception:
+            resp_text = ""
+        parsed = _parse_responses_page_text(resp_text)
+        if parsed:
+            responses_by_notice[notice_index] = parsed
+            notices[notice_index]["responded"] = True
+            notices[notice_index]["response_submitted_on"] = (
+                _latest_submission(parsed))
+            step(f"Response {j + 1}: {len(parsed)} reply(ies), last submitted "
+                 f"{_latest_submission(parsed) or 'date not shown'}")
+        else:
+            step(f"[Warning] Response {j + 1}: no reply details parsed from the page")
+        if files_cached:
+            step(f"Cached (unchanged): response {j + 1} files [{key}]")
+            response_files[notice_index] = [
+                rel for rel in ((old_entry or {}).get("response_files") or [])]
+            for rel in response_files[notice_index]:
+                full = os.path.join(proc_dir, rel)
+                if os.path.isfile(full):
+                    saved.append(full)
+        else:
+            resp_dir = os.path.join(proc_dir, f"response-{notice_index + 1:02d}")
+            got = await _download_attachments_on_page(viewer, step, resp_dir,
+                                                      f"{proc_label}-response{notice_index + 1}",
+                                                      before_download=before_download)
+            saved.extend(got)
+            # The mapped notice index may exceed the parsed blocks (portal data
+            # gaps) — the meta builder guards unmapped indices, keep the files.
+            response_files[notice_index] = list(got)
         try:
             if viewer is not page:
                 await _close_extra_pages(page)
@@ -1823,7 +2340,8 @@ async def _process_proceeding(page: Page, button_index: int, proc_meta: dict,
                                 response_files, old_meta,
                                 datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                                 orders=order_entries, hearings=hearings,
-                                vc_requestable=vc_requestable)
+                                vc_requestable=vc_requestable,
+                                responses_by_notice=responses_by_notice)
         meta_path = os.path.join(proc_dir, "_meta.json")
         with open(meta_path, "w", encoding="utf-8") as f:
             json.dump(meta, f, ensure_ascii=False, indent=2)
@@ -1847,13 +2365,26 @@ async def _process_proceeding(page: Page, button_index: int, proc_meta: dict,
 
 async def download_e_proceedings(page: Page, download_root: str, log_callback,
                                  pan: str = "", is_running=None,
-                                 before_download=None) -> tuple[bool, str, list[dict]]:
+                                 before_download=None,
+                                 include_other_pan: bool = True) -> tuple[bool, str, list[dict]]:
     """F-60 entry point. Syncs e-Proceedings documents (both tabs, all
     proceedings) for the already-logged-in client on `page`.
 
+    Two roles are read:
+      * ``Self`` — proceedings issued to the logged-in PAN's own account;
+      * ``Of Other PAN/TAN`` — proceedings issued to the clients the logged-in
+        user represents (a CA's book). These are saved under
+        ``<download_root>/of-other-pan/<PAN>-<ID>/<NN>-<Proceeding>/`` and the
+        client's PAN/name is recorded in each proceeding's ``_meta.json``
+        (``client`` block) so the UI files them under the right client.
+        Set ``include_other_pan=False`` to sync only the client's own papers.
+
     Incremental: a notice/response already recorded in the proceeding's
     `_meta.json` (matched by portal ref_id + issued_on) with its files still
-    on disk is skipped — only new/changed documents are downloaded.
+    on disk is skipped — only new/changed documents are downloaded. A
+    responded notice already on disk is still re-read once when its
+    submission date was not recorded, so older downloads gain the reply date,
+    remarks and per-reply detail without re-downloading files.
 
     Returns (ok, msg, saved_files) where saved_files is a list of
     {"path", "proceeding", "kind"} dicts — the same broad (ok, msg, saved)
@@ -1867,6 +2398,7 @@ async def download_e_proceedings(page: Page, download_root: str, log_callback,
     saved_files: list[dict] = []
     warnings: list[str] = []
     skipped_total = 0
+    other_summary = {"clients": 0, "proceedings": 0, "new": 0}
 
     def _stopped():
         return (is_running is not None and not is_running())
@@ -1877,57 +2409,161 @@ async def download_e_proceedings(page: Page, download_root: str, log_callback,
         step(f"[Error] Navigation failed: {e}")
         return False, f"Navigation failed: {str(e)[:100]}", []
 
-    # Both tabs — For your Action, then For your Information. Counts come
-    # from the tab labels; we just read whatever cards render after click.
+    # Both tabs — For your Action, then For your Information — for one role.
     tab_defs = [
         ("For your Action", "action"),
         ("For your Information", "info"),
     ]
-    for tab_label, kind in tab_defs:
-        if _stopped():
-            break
-        step(f"Switching to tab: {tab_label}")
-        if not await _activate_eproc_tab(page, tab_label, step):
-            warnings.append(f"{tab_label} tab could not be opened")
-            continue
-        await asyncio.sleep(5)
-        await _dismiss_portal_popups(page, step)
 
-        body_text = ""
-        try:
-            body_text = await page.inner_text("body")
-        except Exception:
-            pass
-        if "No e-Proceedings records are found" in body_text:
-            step(f"Tab '{tab_label}': no records")
-            continue
-
-        procs = await _read_proceedings_on_active_tab(page, step)
-        step(f"Tab '{tab_label}': {len(procs)} proceeding card(s) with view buttons")
-        for proc in procs:
+    async def _sync_role(role: str, root_dir: str, role_pan: str,
+                         label_prefix: str = "") -> None:
+        """Sync every proceeding in both tabs of one role. For the Self role
+        ``root_dir`` is the client's year folder; for the Other role each
+        card's own PAN routes its proceedings to that client's subfolder."""
+        nonlocal skipped_total
+        if not await _select_eproc_role(page, role, step):
+            warnings.append(f"{label_prefix}{role} role could not be opened")
+            return
+        for tab_label, kind in tab_defs:
             if _stopped():
-                break
-            meta = _parse_proceeding_card_text(f"Proceeding Name :\n{proc['name']}\n"
-                                               f"Assessment Year :\n{proc['ay']}\n"
-                                               f"Proceeding Status\n{proc['status']}")
-            saved, warns, skipped, extra = await _process_proceeding(
-                page, proc["button_index"], meta or proc, download_root,
-                log_callback, pan, step, card_index=proc.get("card_index", -1),
-                before_download=before_download)
-            saved_files.extend(
-                {"path": p, "proceeding": proc["name"], "kind": kind} for p in saved)
-            warnings.extend(warns)
-            skipped_total += skipped
+                return
+            step(f"{label_prefix}Switching to tab: {tab_label}")
+            if not await _activate_eproc_tab(page, tab_label, step):
+                warnings.append(f"{label_prefix}{tab_label} tab could not be opened")
+                continue
+            await asyncio.sleep(5)
+            await _dismiss_portal_popups(page, step)
+
+            body_text = ""
+            try:
+                body_text = await page.inner_text("body")
+            except Exception:
+                pass
+            if "No e-Proceedings records are found" in body_text:
+                step(f"{label_prefix}Tab '{tab_label}': no records")
+                continue
+
+            pages = await _proc_page_count(page)
+            step(f"{label_prefix}Tab '{tab_label}': {pages} page(s)")
+            for page_no in range(1, pages + 1):
+                if _stopped():
+                    return
+                if not await _goto_proc_page(page, page_no, step):
+                    warnings.append(
+                        f"{label_prefix}{tab_label}: page {page_no} unreachable")
+                    break
+                await _dismiss_portal_popups(page, step)
+                procs = await _read_proceedings_on_active_tab(page, step)
+                step(f"{label_prefix}Tab '{tab_label}' page {page_no}/{pages}: "
+                     f"{len(procs)} proceeding card(s) with view buttons")
+                for proc in procs:
+                    if _stopped():
+                        return
+                    meta = _parse_proceeding_card_text(
+                        f"Proceeding Name :\n{proc['name']}\n"
+                        f"Assessment Year :\n{proc['ay']}\n"
+                        f"Proceeding Status\n{proc['status']}")
+                    meta = dict(meta or {})
+                    meta.update({
+                        "pan": proc.get("pan", ""),
+                        "tan": proc.get("tan", ""),
+                        "id_type": proc.get("id_type", ""),
+                        "assessee_name": proc.get("assessee_name", ""),
+                        "financial_year": proc.get("financial_year", ""),
+                        "limitation_date": proc.get("limitation_date", ""),
+                        "act": proc.get("act", ""),
+                        "role": role,
+                        "representative": role_pan,
+                    })
+                    if role == _ROLE_SELF:
+                        meta["pan"] = ""  # self papers need no client block
+                        client_root = root_dir
+                    else:
+                        ident = proc.get("pan") or proc.get("tan") or "UNKNOWN"
+                        client_root = os.path.join(
+                            root_dir, _safe_id_dir(proc.get("id_type"), ident,
+                                                   proc.get("assessee_name")))
+                        os.makedirs(client_root, exist_ok=True)
+                        try:
+                            with open(os.path.join(client_root, "_client.json"),
+                                      "w", encoding="utf-8") as f:
+                                json.dump({
+                                    "pan": proc.get("pan", ""),
+                                    "tan": proc.get("tan", ""),
+                                    "id_type": proc.get("id_type", ""),
+                                    "name": proc.get("assessee_name", ""),
+                                    "representative": role_pan,
+                                }, f, ensure_ascii=False, indent=2)
+                        except OSError:
+                            pass
+                    step(f"{label_prefix}{proc['name']} "
+                         f"(AY {proc['ay'] or 'not available'}"
+                         + (f", {proc['pan']}" if proc.get("pan") else "") + ")")
+                    saved, warns, skipped, _extra = await _process_proceeding(
+                        page, proc["button_index"], meta, client_root,
+                        log_callback, role_pan, step,
+                        card_index=proc.get("card_index", -1),
+                        before_download=before_download)
+                    saved_files.extend(
+                        {"path": p, "proceeding": proc["name"], "kind": kind,
+                         "pan": proc.get("pan", ""), "role": role}
+                        for p in saved)
+                    warnings.extend(warns)
+                    skipped_total += skipped
+                    if role == _ROLE_OTHER:
+                        other_summary["proceedings"] += 1
+                        other_summary["new"] += len(saved)
+                    # Opening a proceeding leaves the notices page; return to
+                    # this exact page of the list before the next card.
+                    if not await _goto_proc_page(page, page_no, step):
+                        break
+                    await asyncio.sleep(2)
+
+    # The client's own proceedings first, then those of the clients this
+    # login represents (authorised-representative role).
+    await _sync_role(_ROLE_SELF, download_root, pan)
+
+    if include_other_pan and not _stopped():
+        other_root = os.path.join(download_root, OTHER_PAN_FOLDER)
+        os.makedirs(other_root, exist_ok=True)
+        step(f"Checking 'Of Other PAN/TAN' (clients you represent) → "
+             f"{OTHER_PAN_FOLDER}/")
+        await _sync_role(_ROLE_OTHER, other_root, pan, label_prefix="[Other PAN] ")
+        state = await _role_toggle_state(page)
+        if state.get("present") and state.get("other"):
+            await _select_eproc_role(page, _ROLE_SELF, step)
+        try:
+            client_dirs = [d for d in os.listdir(other_root)
+                           if os.path.isdir(os.path.join(other_root, d))]
+            _other_pan_merge(other_root, client_dirs, pan,
+                             datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+            other_summary["clients"] = len(client_dirs)
+            step(f"Other-PAN clients tracked: {other_summary['clients']}")
+        except Exception as e:
+            step(f"[Warning] Could not write the other-PAN index: {e}")
+            warnings.append("other-PAN index not written")
 
     await update_browser_status(page, "e-Proceedings: Sync Complete!")
     step(f"Sync summary: {len(saved_files)} new file(s), "
          f"{skipped_total} unchanged (skipped), {len(warnings)} warning(s)")
 
+    other_note = ""
+    if include_other_pan and other_summary["clients"]:
+        other_note = (f"{other_summary['clients']} client(s), "
+                      f"{other_summary['proceedings']} proceeding(s) under "
+                      f"{OTHER_PAN_FOLDER}/")
+
     if not saved_files:
         if warnings:
             return False, "; ".join(warnings), []
         if skipped_total:
-            return True, f"Up to date ({skipped_total} unchanged)", []
+            msg = f"Up to date ({skipped_total} unchanged)"
+            if other_note:
+                msg += f" — Of Other PAN/TAN: {other_note}"
+            return True, msg, []
+        if other_summary["clients"]:
+            return False, (f"No new e-Proceedings found — Of Other PAN/TAN: "
+                           f"{other_note}"), []
         return False, "No e-Proceedings found", []
     if warnings:
         return True, "; ".join(warnings), saved_files

@@ -205,6 +205,7 @@ class EprocDocModal(QDialog):
             ("Issued", doc.issued),
             ("Served", doc.served),
             ("Reply deadline", doc.reply_deadline),
+            ("Responded on", getattr(doc, "responded_on", "")),
             ("Response viewed by AO", doc.viewed_by_ao),
         ):
             if value:
@@ -216,6 +217,8 @@ class EprocDocModal(QDialog):
 
         if doc.note:
             self._content_layout.addWidget(self._note_block(doc.note))
+
+        self._add_responses_section(doc)
 
         self._content_layout.addWidget(self._section_label("Assessee"))
         self._content_layout.addWidget(self._assessee_block())
@@ -234,6 +237,60 @@ class EprocDocModal(QDialog):
                 _lbl("No linked documents.", 11, color=t.text_muted))
 
         self._content_layout.addStretch(1)
+
+    def _add_responses_section(self, doc) -> None:
+        """Show the client's filed reply(ies) recorded from the portal.
+
+        The portal's View Response page carries, per reply, the remarks, when
+        it was submitted, whether it was Full/Partial, who filed it and the
+        attachment names. Those are stored in the proceeding meta and shown
+        here, so the reply date and content are visible without opening the
+        portal again.
+        """
+        responses = [
+            item for item in (getattr(doc, "responses", None) or [])
+            if isinstance(item, dict)
+        ]
+        if not responses:
+            return
+        t = _t()
+        self._content_layout.addWidget(self._section_label("Responses"))
+        for number, item in enumerate(responses, start=1):
+            frame = QFrame()
+            frame.setObjectName("docResponse")
+            frame.setStyleSheet(
+                f"#docResponse {{ background:{t.bg_panel}; "
+                f"border:1px solid {t.border}; border-radius:6px; }}")
+            column = QVBoxLayout(frame)
+            column.setContentsMargins(12, 8, 10, 8)
+            column.setSpacing(4)
+
+            bits = []
+            if item.get("submitted_on"):
+                bits.append(f"Submitted {item['submitted_on']}")
+            if item.get("response_type"):
+                bits.append(f"{item['response_type']} response")
+            if item.get("filed_by"):
+                bits.append(f"filed by {item['filed_by']}")
+            column.addWidget(_lbl(" · ".join(bits) or f"Response {number}",
+                                  11, bold=True))
+            if item.get("remarks"):
+                remarks = _lbl(item["remarks"], 11, color=t.text_muted)
+                remarks.setWordWrap(True)
+                column.addWidget(remarks)
+            for attachment in item.get("attachments") or []:
+                name = (attachment.get("filename") or "").strip()
+                if not name:
+                    continue
+                label = (attachment.get("label") or "").strip()
+                text = f"{label}: {name}" if label else name
+                size = (attachment.get("size") or "").strip()
+                if size:
+                    text += f" ({size})"
+                line = _lbl(text, 10, color=t.text_muted)
+                line.setWordWrap(True)
+                column.addWidget(line)
+            self._content_layout.addWidget(frame)
 
     def _add_documents_section(self, doc) -> None:
         """List every file saved for this document.

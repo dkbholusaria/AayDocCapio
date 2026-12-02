@@ -117,6 +117,11 @@ class Doc:
     status: str = ""
     responded: bool = False
     viewed_by_ao: str = ""
+    # Date the client's reply was filed (portal "Response Submitted On",
+    # ``DD-Mon-YYYY``) and the per-reply detail (remarks, response type, who
+    # filed it, attachments) recorded from the portal's View Response page.
+    responded_on: str = ""
+    responses: list = field(default_factory=list)
 
 
 @dataclass
@@ -230,7 +235,31 @@ _DESC_TAIL_RE = re.compile(
 
 _YEAR_FOLDER_RE = re.compile(r"^(AY|TY)_(\d{4})_(\d{2,4})$", re.IGNORECASE)
 
+# Folder (inside an ``e-Proceedings`` root) that holds proceedings for the
+# CLIENTS the logged-in user represents — the portal's "Of Other PAN/TAN"
+# role. Each subfolder is one such client, named ``<PAN>-<name>`` (or
+# ``<TAN>-<name>``). Keep in step with
+# ``automation.downloader_e_proceedings.OTHER_PAN_FOLDER``.
+_OTHER_PAN_FOLDER = "of-other-pan"
+
 _ORDER_KINDS = ("order", "appeal-order", "remand")
+
+
+def _latest_response_date(responses) -> str:
+    """Latest ``submitted_on`` across a notice's replies, in portal display
+    format ``DD-Mon-YYYY`` (or ''). Used when older meta lacks the rolled-up
+    ``response_submitted_on`` field."""
+    best, best_key = "", None
+    for item in responses or []:
+        if not isinstance(item, dict):
+            continue
+        value = (item.get("submitted_on") or "").strip()
+        parsed = _parse_date(value)
+        if parsed is None:
+            continue
+        if best_key is None or parsed > best_key:
+            best, best_key = value, parsed
+    return best
 
 
 def _today() -> date:
@@ -573,6 +602,25 @@ def _load_meta(proc_dir: str) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def _other_pan_triples(eproc_root: str, year_name: str) -> list[tuple[str, str, str]]:
+    """One triple per represented client under ``e-Proceedings/of-other-pan``.
+
+    The downloader stores each "Of Other PAN/TAN" client's proceedings in
+    ``<eproc_root>/of-other-pan/<PAN>-<ID>/``. Those are separate clients
+    with their own folders, so they become their own case roots."""
+    other_root = os.path.join(eproc_root, _OTHER_PAN_FOLDER)
+    try:
+        entries = sorted(os.listdir(other_root))
+    except OSError:
+        return []
+    triples: list[tuple[str, str, str]] = []
+    for name in entries:
+        path = os.path.join(other_root, name)
+        if os.path.isdir(path) and "-" in name and not name.startswith("."):
+            triples.append((name, year_name, path))
+    return triples
+
+
 def _iter_eproc_roots(root: str) -> list[tuple[str, str, str]]:
     """Find ``(client_dir_name, year_folder_name, eproc_root)`` triples.
 
@@ -592,8 +640,10 @@ def _iter_eproc_roots(root: str) -> list[tuple[str, str, str]]:
     if base.lower() == "e-proceedings":
         year_dir = os.path.dirname(root)
         client_dir = os.path.dirname(year_dir)
-        return [(os.path.basename(client_dir), os.path.basename(year_dir),
-                 root)]
+        triples = [(os.path.basename(client_dir), os.path.basename(year_dir),
+                    root)]
+        triples.extend(_other_pan_triples(root, os.path.basename(year_dir)))
+        return triples
 
     triples: list[tuple[str, str, str]] = []
 
@@ -611,6 +661,10 @@ def _iter_eproc_roots(root: str) -> list[tuple[str, str, str]]:
             eproc_root = os.path.join(year_dir, "e-Proceedings")
             if os.path.isdir(eproc_root):
                 triples.append((client_name, year_name, eproc_root))
+                # "Of Other PAN/TAN" role: one subfolder per represented
+                # client. Surface each as its own client so those notices are
+                # tracked under the right PAN, never mixed into this client.
+                triples.extend(_other_pan_triples(eproc_root, year_name))
 
     try:
         entries = sorted(os.listdir(root))
@@ -667,6 +721,10 @@ def _build_meta_docs(case_id: str, proc_name: str, meta: dict) -> list[Doc]:
         responded = (bool(notice.get("responded"))
                      or bool(notice.get("response_files")))
         viewed_by_ao = _display_date(notice.get("viewed_by_ao"))
+        responses = list(notice.get("responses") or [])
+        responded_on = _display_date(notice.get("response_submitted_on"))
+        if not responded_on and responses:
+            responded_on = _display_date(_latest_response_date(responses))
 
         doc = Doc(
             id=_doc_id(case_id, kind, index),
@@ -680,6 +738,8 @@ def _build_meta_docs(case_id: str, proc_name: str, meta: dict) -> list[Doc]:
             files=list(notice.get("files") or []),
             responded=responded,
             viewed_by_ao=viewed_by_ao,
+            responded_on=responded_on,
+            responses=responses,
         )
         docs.append(doc)
         notice_docs_by_index[index] = doc
@@ -688,7 +748,8 @@ def _build_meta_docs(case_id: str, proc_name: str, meta: dict) -> list[Doc]:
             reply_counter += 1
             filename = os.path.basename(rel)
             reply_issue = _trailing_date(filename)
-            reply_issued = _fmt_date(reply_issue) if reply_issue else ""
+            reply_issued = (_fmt_date(reply_issue) if reply_issue
+                            else responded_on)
             reply_section = _section_from_filename(filename) or section
             reply = Doc(
                 id=_doc_id(case_id, "reply", reply_counter),
@@ -704,9 +765,20 @@ def _build_meta_docs(case_id: str, proc_name: str, meta: dict) -> list[Doc]:
                 files=[rel],
                 responded=True,
                 viewed_by_ao=viewed_by_ao,
+                responded_on=reply_issued,
             )
             docs.append(reply)
             doc.responded = True
+        if doc.responded and responded_on:
+            # Re-date replies that still show the notice's issue date (older
+            # downloads dated replies that way) so timelines and the notice
+            # view reflect when the client actually replied.
+            for reply in [d for d in docs
+                          if d.kind == "reply" and d.parent == doc.id]:
+                if not reply.issued or reply.issued == issued:
+                    reply.issued = responded_on
+                    reply.served = responded_on
+                    reply.responded_on = responded_on
 
     # Orders recorded against the CARD (e.g. a "Download Closure Order" on a
     # closed appeal). They are separate documents the portal serves outside
@@ -1083,6 +1155,8 @@ def build_cases(root: str, assessees: list[dict],
             continue
 
         for entry in proc_names:
+            if entry == _OTHER_PAN_FOLDER:
+                continue  # its per-client subfolders are separate roots
             proc_dir = os.path.join(eproc_root, entry)
             if not os.path.isdir(proc_dir):
                 continue
@@ -1096,7 +1170,29 @@ def build_cases(root: str, assessees: list[dict],
             proc_name = (meta_proc.get("name") or "").strip() or folder_proc_name
             proc_ay = (meta_proc.get("ay") or "").strip()
 
-            case_id = f"{pan}:{proc_num:02d}:{year_name}"
+            # "Of Other PAN/TAN" proceedings record the CLIENT they belong
+            # to in the meta's ``client`` block. Use that identity for the
+            # case so the notice is filed under the right PAN / name (and
+            # picked up from the vault when that client is in it too), never
+            # under the login that happens to be able to see it.
+            client_meta = meta.get("client") or {}
+            case_pan = (client_meta.get("pan") or pan).strip().upper() or pan
+            case_match = by_pan.get(case_pan) or {}
+            case_name = (case_match.get("name") or client_meta.get("name")
+                         or assessee_name).strip()
+            if case_pan != pan:
+                case_assessee = Assessee(
+                    name=case_name or case_pan,
+                    pan=case_pan,
+                    email=(case_match.get("email") or "").strip(),
+                    phone=(case_match.get("phone")
+                           or case_match.get("mobile") or "").strip(),
+                    ward=(case_match.get("group") or "").strip(),
+                )
+            else:
+                case_assessee = assessee
+
+            case_id = f"{case_pan}:{proc_num:02d}:{year_name}"
             override = state.get(case_id)
 
             if meta:
@@ -1106,12 +1202,12 @@ def build_cases(root: str, assessees: list[dict],
 
             case = Case(
                 id=case_id,
-                pan=pan,
-                name=assessee_name,
+                pan=case_pan,
+                name=case_name or assessee_name,
                 ays=_case_ays(year_name, proc_ay),
                 case_open=True,
                 remanded=False,
-                assessee=assessee,
+                assessee=case_assessee,
                 docs=docs,
                 appeals=[],
                 proc_name=proc_name,
