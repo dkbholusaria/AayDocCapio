@@ -6,6 +6,14 @@ All notable changes to AayDocCapio are documented here.
 
 ### New Features
 
+#### e-Proceedings: "Of Other PAN/TAN" role and response history (F-54, #54)
+- **Both portal roles are synced in one run** — the client's own proceedings and the proceedings of every client the login represents ("Of Other PAN/TAN")
+- **Other-PAN notices are filed under their real client** — saved in `e-Proceedings/of-other-pan/<PAN>-<client>/`, with the PAN and name recorded in the proceeding metadata, and shown as that client's cases in the e-Proceedings workspace (matched to the vault when the client is there)
+- **Every page of the list is read**, not just the first ten proceedings
+- **Response history per notice** — response due date, whether a reply was filed and when, plus each reply's remarks, Full/Partial type, who filed it, its attachments and acknowledgement
+- **DIN recorded** — the portal's ITBA document reference number is kept and shown in the document viewer
+- **Incremental** — a repeat run downloads nothing and reports "Up to date"; a previously downloaded replied notice is re-read once, without re-downloading files, to fill in its submission date
+
 #### Backup and restore (F-19, #19)
 - **A new Backup & Restore section in Settings** — shows the last backup, its result, the next scheduled run, where backups are kept and how much of the maximum size is used
 - **One-click full backup** to a folder of your choice; later backups are incremental and only carry what changed

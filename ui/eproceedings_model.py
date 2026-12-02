@@ -122,6 +122,8 @@ class Doc:
     # filed it, attachments) recorded from the portal's View Response page.
     responded_on: str = ""
     responses: list = field(default_factory=list)
+    # Portal "Document reference ID" (the ITBA DIN) for a notice/order.
+    din: str = ""
 
 
 @dataclass
@@ -740,6 +742,7 @@ def _build_meta_docs(case_id: str, proc_name: str, meta: dict) -> list[Doc]:
             viewed_by_ao=viewed_by_ao,
             responded_on=responded_on,
             responses=responses,
+            din=(notice.get("din") or "").strip(),
         )
         docs.append(doc)
         notice_docs_by_index[index] = doc

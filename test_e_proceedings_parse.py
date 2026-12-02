@@ -380,6 +380,8 @@ def test_notices_parse_response_dates():
     assert notices[0]["responded"] is True
     assert notices[0]["response_submitted_on"] == "01-Dec-2026"
     assert notices[0]["response_due"] == "02-Dec-2026"
+    assert notices[0]["din"] == "ITBA/AST/S/133(6)/2026-27/1000000001(1)"
+    assert notices[1]["din"] == "ITBA/AST/S/142/2026-27/1000000002(1)"
     assert notices[1]["responded"] is False
     assert notices[1]["response_submitted_on"] == ""
 
@@ -478,6 +480,7 @@ def test_model_builds_other_pan_cases_under_client(tmp_path):
                            "attachments": [{"label": "reply",
                                             "filename": "sample.pdf",
                                             "size": "1 KB"}]}],
+            "din": "ITBA/AST/S/133(6)/2026-27/1000000001(1)",
             "section": "133(6)", "viewed_by_ao": "", "is_order": False,
             "files": ["notice-01/sample.pdf"],
             "response_files": ["response-01/sample.pdf"],
@@ -503,6 +506,7 @@ def test_model_builds_other_pan_cases_under_client(tmp_path):
     assert notice.responded is True
     assert notice.responded_on == "01-Dec-2026"
     assert notice.responses[0]["remarks"] == "reply filed"
+    assert notice.din.endswith("1000000001(1)")
     reply = [d for d in other.docs if d.kind == "reply"][0]
     assert reply.issued == "01-Dec-2026"
     assert reply.responded_on == "01-Dec-2026"

@@ -1240,3 +1240,35 @@ Base: merged B-40 GST lifecycle (`2cccd05`).
   PyQt6-missing UI tests in this environment. A local synthetic run confirmed
   five GST orders reopening with five related notices closing, and five IT
   order proceedings staying open.
+
+## F-54 — e-Proceedings "Of Other PAN/TAN" role + response submission detail (2026-12-02)
+
+Issue: #54. Plan: `PlansofThisProject/F-54_eproc_other_pan_tan.md`.
+
+- **Role sync** — `download_e_proceedings` now reads the client's own (Self)
+  papers and then the "Of Other PAN/TAN" role, for both tabs, with the role
+  toggle confirmed by `aria-checked`.
+- **Other-PAN storage** — papers go to
+  `e-Proceedings/of-other-pan/<PAN>-<client>/NN-<proceeding>/`; each
+  proceeding's `_meta.json` gains a `client` block (PAN/TAN, name, role,
+  representative) and `of-other-pan/_role.json` indexes represented clients.
+- **Pagination** — every mat-paginator page is read (first page rewind + next),
+  and the same page is restored after each proceeding.
+- **Response detail** — the View Response page is parsed for each reply's
+  remarks, `Response Submitted On`, `Response Type`, `Response Filed By`,
+  attachments and acknowledgement; `Response Due Date`, the hidden
+  `Last Response submitted On`, and the ITBA DIN are captured per notice.
+- **Model/UI** — `Doc.responded_on`, `Doc.responses`, `Doc.din`; other-PAN
+  folders become their own client cases (vault name when present); the doc
+  modal shows the responded-on chip, DIN and a Responses section; the
+  timeline reply annotation shows the submission date.
+- **Incremental** — replied notices with a recorded submission date are
+  skipped; a cached reply without one is re-read once without re-downloading
+  files.
+- Tests: 13 new cases in `test_e_proceedings_parse.py` (role card, pagination,
+  response parser, DIN/dates, meta client merge, cached merge, other-PAN
+  index, model routing). 34 tests incl. the no-real-identifiers guard pass.
+- Live: one full sync downloaded the Self issue letter and the other-PAN
+  143(3) notice + 8 reply attachments + acknowledgement; the model built two
+  cases with the reply date and both replies; a second run reported
+  "Up to date (3 unchanged)" with no duplicate files.

@@ -218,6 +218,12 @@ class EprocDocModal(QDialog):
         if doc.note:
             self._content_layout.addWidget(self._note_block(doc.note))
 
+        if getattr(doc, "din", ""):
+            din = _lbl(f"DIN: {doc.din}", 10, color=t.text_muted)
+            din.setWordWrap(True)
+            din.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            self._content_layout.addWidget(din)
+
         self._add_responses_section(doc)
 
         self._content_layout.addWidget(self._section_label("Assessee"))

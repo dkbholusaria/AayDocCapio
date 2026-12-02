@@ -692,6 +692,8 @@ def _parse_notices_page_text(raw: str) -> list[dict]:
                           block)
         ao_m = re.search(r"Response viewed by AO on\s*:\s*([^\n]+)", block)
         last_m = re.search(r"Last Response submitted On\s*:\s*([^\n]+)", block)
+        # The ITBA document-reference number (DIN) — always begins "ITBA/".
+        din_m = re.search(r"\b(ITBA/[^\n]+)", block)
         description = desc_m.group(1).strip() if desc_m else ""
         responded = "View Response" in block
         if "Not Responded" in block:
@@ -703,6 +705,7 @@ def _parse_notices_page_text(raw: str) -> list[dict]:
             "response_due": due_m.group(1).strip() if due_m else "",
             "responded": responded,
             "response_submitted_on": last_m.group(1).strip() if last_m else "",
+            "din": din_m.group(1).strip() if din_m else "",
             "section": sec_m.group(1) if sec_m else "",
             "viewed_by_ao": ao_m.group(1).strip() if ao_m else "",
             "is_order": "order" in description.lower(),
@@ -1299,6 +1302,7 @@ def _diff_build_meta(proc_meta: dict, notices: list[dict],
                                       or src.get("response_submitted_on")
                                       or (old or {}).get("response_submitted_on", "")),
             "responses": responses,
+            "din": src.get("din", ""),
             "section": src.get("section", ""),
             "viewed_by_ao": src.get("viewed_by_ao", ""),
             "is_order": bool(src.get("is_order", False)),
@@ -1427,6 +1431,7 @@ def _build_proc_meta(proc_meta: dict, notices: list[dict],
             "response_submitted_on": (_latest_submission(responses)
                                       or src.get("response_submitted_on", "")),
             "responses": responses,
+            "din": src.get("din", ""),
             "section": src.get("section", ""),
             "viewed_by_ao": src.get("viewed_by_ao", ""),
             "is_order": bool(src.get("is_order", False)),
@@ -1608,7 +1613,10 @@ async def _download_attachments_on_page(page: Page, step, save_dir: str, tag: st
             step(f"[Warning] Attachment download {k} failed: {e}")
 
     # (b) response attachments (span.hyperLink, filename ends .pdf) — direct
-    # download on click (confirmed live in View Response)
+    # download on click (confirmed live in View Response). The page can
+    # re-render after each download (positions shift, duplicate labels), so
+    # every click re-resolves its locator and is retried with force before
+    # being reported as failed.
     links = page.locator("span.hyperLink")
     ln = await links.count()
     for k in range(ln):
@@ -1620,18 +1628,31 @@ async def _download_attachments_on_page(page: Page, step, save_dir: str, tag: st
             continue
         if before_download:
             await before_download()
-        try:
-            async with page.expect_download(timeout=30000) as dl_info:
-                await links.nth(k).click(timeout=10000)
-            download = await dl_info.value
-            fname = _sanitize_name(download.suggested_filename or label)
-            path = _dedupe_path(save_dir, fname)
-            await download.save_as(path)
-            _strip_owner_encryption(path)
-            saved.append(path)
-            step(f"[Victory] Saved response attachment: {os.path.basename(path)}")
-        except Exception as e:
-            step(f"[Warning] Response attachment '{label}' failed: {e}")
+        saved_ok = False
+        for attempt in range(1, 3):
+            try:
+                target = page.locator("span.hyperLink").nth(k)
+                async with page.expect_download(timeout=30000) as dl_info:
+                    try:
+                        await target.click(timeout=10000)
+                    except Exception:
+                        await target.click(timeout=8000, force=True)
+                download = await dl_info.value
+                fname = _sanitize_name(download.suggested_filename or label)
+                path = _dedupe_path(save_dir, fname)
+                await download.save_as(path)
+                _strip_owner_encryption(path)
+                saved.append(path)
+                saved_ok = True
+                step(f"[Victory] Saved response attachment: {os.path.basename(path)}")
+                break
+            except Exception as e:
+                if attempt == 2:
+                    step(f"[Warning] Response attachment '{label}' failed: {e}")
+                else:
+                    await asyncio.sleep(1)
+        if not saved_ok:
+            continue
 
     # (c) Acknowledgement button (View Response page)
     ack = page.locator("button[aria-label='Download Acknowledgement']")
