@@ -107,6 +107,11 @@ To force a fresh copy of a document, delete that file from the client folder and
 
 ### Bug Fixes
 
+#### e-Proceedings keeps going when one order popup stays open (#135)
+- **Fixed a sync stopping with "could not open" and downloading nothing** after a closed proceeding's **Download Closure Order** popup failed to show its Download button: that popup's backdrop stayed over the list and blocked the next proceeding's button, so the run gave up on the whole client
+- **The order popup is now given time to render** instead of being checked once, and one that cannot be closed is removed safely before moving on
+- **The next proceeding is opened with a retry**, and a proceeding that still cannot be opened keeps the documents already downloaded for it
+
 #### Download Documents tab can now pick the year and run (B-1)
 - **Fixed downloads started from Income Tax ▸ Download Documents always being blocked** with "Please select at least one Assessment / Tax Year" — that tab had no year selector of its own, and the only one in the app lives on the Home screen, which isn't visible from the Income Tax hub
 - **The tab now has its own Assessment / Tax Year selector**, with the same multi-year picking and ⚙ Manage Years shortcut as Home; the two stay in step both ways, so a year chosen in either place applies everywhere
