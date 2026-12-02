@@ -137,17 +137,89 @@ async def _close_blocking_overlays(page: Page) -> None:
         await page.evaluate(
             """() => {
             document.querySelectorAll(
-                '.modal-backdrop, .cdk-overlay-backdrop-showing'
+                '.modal-backdrop, .modal-backdrop.show, .cdk-overlay-backdrop-showing'
             ).forEach(el => el.remove());
             document.querySelectorAll('.modal.show').forEach(el => {
                 el.classList.remove('show');
                 el.style.display = 'none';
                 el.setAttribute('aria-hidden', 'true');
             });
+            // A Closure Order popup can also live inside a CDK overlay
+            // pane rather than a Bootstrap modal — hide it too, but only
+            // when it is the order popup (never a notice-detail viewer the
+            // caller is still using).
+            document.querySelectorAll('.cdk-overlay-pane').forEach(el => {
+                if (el.querySelector('#downloadClosurePopup, .row.marginTopModel')) {
+                    el.style.display = 'none';
+                }
+            });
+            const pop = document.querySelector('#downloadClosurePopup');
+            if (pop) {
+                pop.classList.remove('show');
+                pop.style.display = 'none';
+                pop.setAttribute('aria-hidden', 'true');
+            }
+            document.body.classList.remove('modal-open');
         }"""
         )
     except Exception:
         pass
+
+
+async def _overlay_present(page: Page) -> bool:
+    """True while a modal/backdrop is still on screen and would intercept
+    pointer events. Used to verify a popup actually closed."""
+    try:
+        return bool(await page.evaluate(
+            """() => {
+            const visible = el => {
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+            };
+            return [...document.querySelectorAll(
+                '.modal.show, .modal-backdrop.show, '
+                + '.cdk-overlay-backdrop-showing'
+            )].some(visible);
+        }"""
+        ))
+    except Exception:
+        return False
+
+
+async def _close_order_modal(page: Page, timeout: float = 6.0) -> None:
+    """Close the Closure Order popup and confirm its backdrop went away.
+
+    This popup is a Bootstrap modal with ``data-backdrop="static"``: an
+    ESC press or a backdrop click does nothing by design. If it is left open
+    (e.g. its Download button never rendered), the next proceeding's
+    'View Notices/Orders' click is intercepted and the whole sync fails.
+    Try the real close controls first; if the overlay is still up after
+    ``timeout`` seconds, force it off. Never raises."""
+    selectors = (
+        "#downloadClosurePopup button:has-text('Cancel')",
+        "#downloadClosurePopup .close-btn",
+        "#downloadClosurePopup .close",
+        ".modal.show button:has-text('Cancel')",
+        ".modal.show .close-btn",
+        ".modal.show .close",
+        ".cdk-overlay-pane button:has-text('Cancel')",
+        ".cdk-overlay-pane button:has-text('close')",
+    )
+    for sel in selectors:
+        try:
+            loc = page.locator(sel).first
+            if await loc.count() and await loc.is_visible(timeout=800):
+                await loc.click(timeout=4000)
+                break
+        except Exception:
+            continue
+    waited = 0.0
+    while waited < timeout:
+        if not await _overlay_present(page):
+            return
+        await asyncio.sleep(0.5)
+        waited += 0.5
+    await _close_blocking_overlays(page)
 
 
 async def _activate_eproc_tab(page: Page, tab_label: str, step) -> bool:
@@ -185,6 +257,48 @@ async def _activate_eproc_tab(page: Page, tab_label: str, step) -> bool:
     else:
         step(f"[Warning] Could not open tab '{tab_label}'")
     return ok
+
+
+async def _open_proceeding_notices(page: Page, index: int, step) -> bool:
+    """Click the ``index``-th 'View Notices/Orders' button, clearing stuck
+    overlays between attempts and falling back to a JS click.
+
+    A Closure Order popup from the previous proceeding leaves a static
+    Bootstrap backdrop that swallows the click — the retry with overlay
+    cleanup is what keeps one stuck popup from failing the whole sync.
+    Returns True when the notices page opened."""
+    selector = "button:has-text('View Notices/Orders')"
+    for attempt in range(1, 4):
+        await _close_blocking_overlays(page)
+        try:
+            await page.locator(selector).nth(index).click(timeout=12000)
+            step(f"Opened proceeding {index + 1} (attempt {attempt})")
+            return True
+        except Exception as e:
+            step(f"[Warning] Proceeding {index + 1} click attempt {attempt} "
+                 f"failed: {str(e)[:160]}")
+            if attempt < 3:
+                await asyncio.sleep(2)
+    try:
+        clicked = await page.evaluate(
+            """(i) => {
+            const btns = [...document.querySelectorAll('button')].filter(
+                b => (b.innerText || '').includes('View Notices/Orders'));
+            const b = btns[i];
+            if (!b || b.disabled) return false;
+            b.click();
+            return true;
+        }""",
+            index,
+        )
+    except Exception as e:
+        step(f"[Warning] JS proceeding click failed: {e}")
+        return False
+    if clicked:
+        step(f"Opened proceeding {index + 1} via JS fallback")
+    else:
+        step(f"[Warning] Could not open proceeding {index + 1}")
+    return bool(clicked)
 
 
 async def navigate_to_e_proceedings(page: Page, log_callback) -> Page:
@@ -1169,19 +1283,56 @@ def _order_title(modal_title: str, filename: str) -> str:
 async def _visible_download_button(page: Page):
     """Return the first VISIBLE 'Download' button inside a portal overlay
     (the Closure/Order modal renders one). None when no overlay is open."""
-    try:
-        btns = page.locator(
-            ".cdk-overlay-pane button:has-text('Download'), "
-            ".modal.show button:has-text('Download')")
-        for i in range(await btns.count()):
-            candidate = btns.nth(i)
-            try:
-                if await candidate.is_visible(timeout=800):
-                    return candidate
-            except Exception:
-                continue
-    except Exception:
-        pass
+    return await _wait_visible_download_button(page)
+
+
+async def _wait_visible_download_button(page: Page, selector: str = "",
+                                        timeout: float = 12.0):
+    """Poll for the first VISIBLE 'Download' button inside a portal overlay.
+
+    The Closure/Order popup renders Angular-side: right after the card button
+    is clicked a ``customLoaderBackdrop`` covers the list and the modal body
+    arrives a moment later. Sampling once at a fixed delay is a race — poll
+    until the button is visible or ``timeout`` seconds pass. ``selector``
+    narrows the search to one overlay when the caller knows which one it
+    expects. None when nothing appeared.
+    """
+    roots = ([s.strip() for s in selector.split(",") if s.strip()]
+             or [".cdk-overlay-pane", ".modal.show"])
+    js = """(roots) => {
+        for (const root of document.querySelectorAll(roots.join(','))) {
+            const r = root.getBoundingClientRect();
+            if (!r.width && !r.height) continue;
+            for (const b of root.querySelectorAll('button')) {
+                const br = b.getBoundingClientRect();
+                if (!br.width) continue;
+                if (/^Download/i.test((b.innerText || '').trim())) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }"""
+    waited = 0.0
+    while True:
+        try:
+            if await page.evaluate(js, roots):
+                break
+        except Exception:
+            pass
+        if waited >= timeout:
+            return None
+        await asyncio.sleep(1.0)
+        waited += 1.0
+    btn_sel = ", ".join(f"{r} button:has-text('Download')" for r in roots)
+    btns = page.locator(btn_sel)
+    for i in range(await btns.count()):
+        candidate = btns.nth(i)
+        try:
+            if await candidate.is_visible(timeout=800):
+                return candidate
+        except Exception:
+            continue
     return None
 
 
@@ -1212,13 +1363,22 @@ async def _read_order_modal_rows(page: Page) -> list[dict]:
 
     Returns ``[{"row_index": int, "filename": str}]``. Empty when the open
     overlay is not the closure-order modal (the caller then falls back to the
-    generic Download-button scan).
+    generic Download-button scan). The popup is matched by its document
+    rows, so the generic ``.modal.show`` wrapper — which may be some other
+    dialog entirely — is never read as an order modal.
     """
     try:
         return await page.evaluate(
             """() => {
-                const root = document.querySelector('#downloadClosurePopup')
-                          || document.querySelector('.modal.show');
+                const roots = [
+                    document.querySelector('#downloadClosurePopup'),
+                    ...[...document.querySelectorAll('.modal.show')]
+                        .filter(m => m.querySelector('.row.marginTopModel')),
+                    ...[...document.querySelectorAll('.cdk-overlay-pane')]
+                        .filter(p => p.querySelector('.row.marginTopModel')),
+                ];
+                const root = roots.find(el => el &&
+                    el.getBoundingClientRect().width > 0);
                 if (!root) return [];
                 const rows = [...root.querySelectorAll('.row.marginTopModel')];
                 const out = [];
@@ -1276,6 +1436,13 @@ async def _download_proceeding_orders(page: Page, card_index: int, proc_dir: str
         return saved, entries, warns
     step(f"Order button(s) on this proceeding: {[b['t'] for b in buttons]}")
 
+    # Only a real closure-order popup means the overlay is ours to work in.
+    # A customLoaderBackdrop or an unrelated modal triggered by the click
+    # must not be treated as the order modal.
+    order_modal = ("#downloadClosurePopup, "
+                   ".modal.show:has(.row.marginTopModel), "
+                   ".cdk-overlay-pane:has(.row.marginTopModel)")
+
     known_files = {os.path.basename(rel)
                    for o in (old_orders or [])
                    for rel in (o.get("files") or [])}
@@ -1292,18 +1459,21 @@ async def _download_proceeding_orders(page: Page, card_index: int, proc_dir: str
             continue
         await asyncio.sleep(4)
 
-        dl_btn = await _visible_download_button(page)
+        # The modal is an Angular/Bootstrap popup: it can take a few seconds
+        # to finish rendering after a loader overlay has come and gone.
+        # Poll for the Download button instead of sampling once.
+        dl_btn = await _wait_visible_download_button(page, order_modal)
         if dl_btn is None:
             step(f"[Warning] No Download button appeared for order '{label}'")
             warns.append(f"{proc_label}: order '{label}' modal did not open")
             await _dismiss_portal_popups(page, step)
+            await _close_blocking_overlays(page)
             continue
 
         # Overlay text carries the title and full portal filename.
         overlay_text = ""
         try:
-            overlay_text = await page.locator(
-                ".cdk-overlay-pane, .modal.show").last.inner_text()
+            overlay_text = await page.locator(order_modal).last.inner_text()
         except Exception:
             pass
         modal_title = (overlay_text.splitlines() or [label])[0].strip() or label
@@ -1329,10 +1499,15 @@ async def _download_proceeding_orders(page: Page, card_index: int, proc_dir: str
                 row_index = target["row_index"]
                 row = page.locator(
                     "#downloadClosurePopup .row.marginTopModel"
-                    ", .modal.show .row.marginTopModel").nth(row_index)
+                    ", .modal.show .row.marginTopModel"
+                    ", .cdk-overlay-pane .row.marginTopModel").nth(row_index)
                 btn = row.locator("button.downloadTemplate, button").first
                 try:
                     if not await btn.is_visible(timeout=2000):
+                        # Row read but its button vanished (portal re-render
+                        # between reads). Never record it as downloaded.
+                        warns.append(f"{proc_label}: order row "
+                                     f"{row_index + 1} had no Download button")
                         continue
                     if before_download:
                         await before_download()
@@ -1415,21 +1590,16 @@ async def _download_proceeding_orders(page: Page, card_index: int, proc_dir: str
                 "filename": downloads_here[0],
                 "files": [f"order-{n:02d}/{f}" for f in downloads_here],
             })
+        else:
+            # Nothing was downloaded (modal empty or every row failed) — do
+            # not record an order entry that points at folders with no files.
+            warns.append(f"{proc_label}: order '{label}' had no downloadable "
+                         f"document")
         # Close the modal so the next button is clickable.
-        for sel in ("#downloadClosurePopup button:has-text('Cancel')",
-                    "#downloadClosurePopup .close-btn",
-                    ".modal.show button:has-text('Cancel')",
-                    ".cdk-overlay-pane button:has-text('Cancel')",
-                    ".cdk-overlay-pane button:has-text('close')"):
-            try:
-                loc = page.locator(sel).first
-                if await loc.count() and await loc.is_visible(timeout=800):
-                    await loc.click(timeout=4000)
-                    break
-            except Exception:
-                continue
+        await _close_order_modal(page)
         await asyncio.sleep(2)
         await _dismiss_portal_popups(page, step)
+        await _close_blocking_overlays(page)
 
     return saved, entries, warns
 
@@ -1466,20 +1636,25 @@ async def _process_proceeding(page: Page, button_index: int, proc_meta: dict,
     # Order documents hang off the proceeding CARD itself (e.g. "Download
     # Closure Order" on a closed appeal) — grab them while the list is still
     # on screen, before navigating away.
-    order_paths, order_entries, order_warns = await _download_proceeding_orders(
-        page, card_index, proc_dir, proc_label,
-        old_meta.get("orders") or [], step, before_download=before_download)
+    try:
+        order_paths, order_entries, order_warns = await _download_proceeding_orders(
+            page, card_index, proc_dir, proc_label,
+            old_meta.get("orders") or [], step, before_download=before_download)
+    except Exception as e:
+        # Order sync is best-effort: an unexpected failure here must never
+        # cost the notices/response sync that follows.
+        step(f"[Warning] Order sync for '{proc_label}' failed: {e}")
+        await _close_blocking_overlays(page)
+        order_paths, order_entries, order_warns = [], [], [
+            f"{proc_label}: order sync failed"]
     saved.extend(order_paths)
     warns.extend(order_warns)
     if order_entries:
         step(f"Orders on this proceeding: {len(order_entries)}")
 
-    try:
-        btn = page.locator("button:has-text('View Notices/Orders')").nth(button_index)
-        await btn.click(timeout=15000)
-    except Exception as e:
-        step(f"[Warning] Could not open proceeding {button_index + 1}: {e}")
-        return [], [f"{proc_label}: could not open ({str(e)[:60]})"], 0, {}
+    if not await _open_proceeding_notices(page, button_index, step):
+        return saved, warns + [f"{proc_label}: could not open"], skipped, {
+            "orders": order_entries}
     await asyncio.sleep(5)
     await _dismiss_portal_popups(page, step)
     await _close_extra_pages(page)

@@ -111,6 +111,12 @@ To force a fresh copy of a document, delete that file from the client folder and
 
 ### Bug Fixes
 
+#### e-Proceedings keeps going when one order popup stays open (#135)
+- **Fixed a sync stopping with "could not open" and downloading nothing** after a closed proceeding's **Download Closure Order** popup failed to show its Download button: that popup's backdrop stayed over the list and blocked the next proceeding's button, so the run gave up on the whole client
+- **The order popup is now given time to render** instead of being checked once — slow portal loads no longer count as "the popup never opened"
+- **A popup that cannot be closed is removed safely** before moving on, and the next proceeding is opened with a retry and a direct fallback click
+- **A proceeding that still cannot be opened keeps the documents already downloaded for it**, and an empty order popup no longer records an order that points at an empty folder
+
 #### Real client details removed from the codebase, docs and examples (#25)
 - **All examples, placeholders, sample mockups, tests and docs now use clearly fake data** — no real client name, username, company name, TAN, PAN, GSTIN, email or password appears anywhere in the repository or its history going forward
 - **Approved placeholders are standardised** — names `Sample Client` / `Sample Pvt Ltd` / `Test User`, PAN `AABCP1234F`, TAN `ABCD12345E`, GST username `GSTLOGIN01`, email `client@example.com`, and only obvious test passwords such as `testpass`
