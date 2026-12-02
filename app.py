@@ -7017,6 +7017,12 @@ class AayDocCapioApp(QMainWindow):
             key = f"{module}_fetched" if result.get("ok") else f"{module}_failed"
             self._eproc_auto_counts[key] = self._eproc_auto_counts.get(key, 0) + 1
             if result.get("ok"):
+                options = result.get("options")
+                if module == "gstat" and isinstance(options, dict) and options.get("bench"):
+                    try:
+                        store.save_gstat_form_options(options)
+                    except Exception:
+                        pass
                 try:
                     changed = apply_litigation_fetch(store, module, case_id, result)
                 except Exception as exc:

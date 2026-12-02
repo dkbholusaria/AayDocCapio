@@ -137,19 +137,21 @@ def _now_label() -> str:
     return datetime.now().strftime("%d-%b-%Y %H:%M")
 
 
-def _portal_options():
+def _portal_options(cached=None):
     """(bench, case-type, search-type) options for the search dialog.
 
-    Never called at app startup — only when the user opens the dialog.
-    Falls back to the local constants above if the automation module is
-    not available yet or its option lists are in an unexpected shape.
+    Order of preference: the lists last read from the portal (cached in the
+    litigation store), then the automation module's bundled constants, then the
+    local fallbacks above. This is what lets a bench the portal adds later show
+    up without a code change. Never called at app startup — only when the user
+    opens the dialog.
     """
     try:
         from automation.gstat_case_status import (  # noqa: PLC0415
             LOCATION_OPTIONS, CASE_TYPE_OPTIONS, SEARCH_TYPE_OPTIONS,
         )
     except Exception:
-        return _FALLBACK_BENCHES, _FALLBACK_CASE_TYPES, _FALLBACK_SEARCH_TYPES
+        LOCATION_OPTIONS = CASE_TYPE_OPTIONS = SEARCH_TYPE_OPTIONS = None
 
     def _norm(opts, fallback):
         if not isinstance(opts, list) or not opts:
@@ -162,9 +164,34 @@ def _portal_options():
                 out.append((str(opt), str(opt)))
         return out or fallback
 
-    return (_norm(LOCATION_OPTIONS, _FALLBACK_BENCHES),
-            _norm(CASE_TYPE_OPTIONS, _FALLBACK_CASE_TYPES),
-            _norm(SEARCH_TYPE_OPTIONS, _FALLBACK_SEARCH_TYPES))
+    cached = cached if isinstance(cached, dict) else {}
+    return (_norm(cached.get("bench"), None)
+            or _norm(LOCATION_OPTIONS, _FALLBACK_BENCHES),
+            _norm(cached.get("case_type"), None)
+            or _norm(CASE_TYPE_OPTIONS, _FALLBACK_CASE_TYPES),
+            _norm(cached.get("search_type"), None)
+            or _norm(SEARCH_TYPE_OPTIONS, _FALLBACK_SEARCH_TYPES))
+
+
+class _OptionsWorker(QObject):
+    """Read the portal's dropdowns without running a search."""
+
+    finished = pyqtSignal(dict)
+
+    def run(self):
+        try:
+            from automation.gstat_case_status import fetch_gstat_form_options
+        except Exception as e:
+            self.finished.emit(
+                {"ok": False, "reason": f"unavailable:{e.__class__.__name__}:{e}",
+                 "options": {}})
+            return
+        try:
+            res = asyncio.run(fetch_gstat_form_options())
+        except Exception as e:
+            res = {"ok": False, "reason": f"error:{e.__class__.__name__}:{e}",
+                   "options": {}}
+        self.finished.emit(res)
 
 
 class _FetchWorker(QObject):
@@ -202,7 +229,7 @@ class _FetchWorker(QObject):
 
 
 class GSTATCaseDialog(QDialog):
-    def __init__(self, parent=None, case=None):
+    def __init__(self, parent=None, case=None, options=None):
         super().__init__(parent)
         self.setWindowTitle("Add GSTAT Case" if case is None else "Edit GSTAT Case")
         self.setMinimumWidth(520)
@@ -212,11 +239,23 @@ class GSTATCaseDialog(QDialog):
         form = QFormLayout()
         form.setSpacing(8)
 
-        benches, case_types, search_types = _portal_options()
+        benches, case_types, search_types = _portal_options(options)
 
         self.bench = QComboBox()
+        self.bench.setEditable(True)
+        self.bench.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         for label, value in benches:
             self.bench.addItem(label, value)
+        self.btn_refresh_benches = QPushButton("Load from portal")
+        self.btn_refresh_benches.setToolTip(
+            "Read the current bench / case-type list from gstat.gov.in")
+        self.btn_refresh_benches.clicked.connect(self._load_benches)
+        self._options_worker = None
+        self._options_thread = None
+        bench_row = QHBoxLayout()
+        bench_row.setSpacing(6)
+        bench_row.addWidget(self.bench, 1)
+        bench_row.addWidget(self.btn_refresh_benches)
         self.case_type = QComboBox()
         for label, value in case_types:
             self.case_type.addItem(label, value)
@@ -232,7 +271,7 @@ class GSTATCaseDialog(QDialog):
         self.notes = QTextEdit()
         self.notes.setMaximumHeight(80)
 
-        form.addRow("Bench *", self.bench)
+        form.addRow("Bench *", bench_row)
         form.addRow("Case Type *", self.case_type)
         form.addRow("Search Type *", self.search_type)
         form.addRow("Search Value *", self.search_value)
@@ -253,7 +292,62 @@ class GSTATCaseDialog(QDialog):
         for i in range(combo.count()):
             if combo.itemData(i) == value:
                 combo.setCurrentIndex(i)
-                break
+                return
+        if combo.isEditable() and str(value or "").strip():
+            combo.setEditText(str(value))
+
+    def _replace_options(self, combo, options, keep_text=False):
+        """Repopulate a combo, keeping the current pick when it still exists."""
+        old_value = combo.currentData()
+        old_text = combo.currentText().strip()
+        combo.blockSignals(True)
+        combo.clear()
+        for label, value in options:
+            combo.addItem(str(label), str(value))
+        combo.blockSignals(False)
+        for i in range(combo.count()):
+            if combo.itemData(i) == old_value:
+                combo.setCurrentIndex(i)
+                return
+        for i in range(combo.count()):
+            if combo.itemText(i).strip().lower() == old_text.lower():
+                combo.setCurrentIndex(i)
+                return
+        if keep_text and old_text:
+            combo.setEditText(old_text)
+
+    def _load_benches(self):
+        """Read the portal's lists in a background thread and refresh the combos."""
+        if self._options_thread and self._options_thread.is_alive():
+            return
+        self.btn_refresh_benches.setEnabled(False)
+        self.btn_refresh_benches.setText("Loading...")
+        self._options_worker = _OptionsWorker()
+        self._options_thread = threading.Thread(
+            target=self._options_worker.run, daemon=True)
+        self._options_worker.finished.connect(self._on_benches_loaded)
+        self._options_thread.start()
+
+    def _on_benches_loaded(self, res):
+        self.btn_refresh_benches.setEnabled(True)
+        self.btn_refresh_benches.setText("Load from portal")
+        options = res.get("options") if isinstance(res, dict) else None
+        if not res.get("ok") or not isinstance(options, dict) or not options.get("bench"):
+            QMessageBox.information(
+                self, "GSTAT",
+                "Could not read the bench list from the portal. "
+                "The current list is kept.")
+            return
+        self._replace_options(self.bench, options.get("bench") or [],
+                              keep_text=True)
+        if options.get("case_type"):
+            self._replace_options(self.case_type, options["case_type"])
+        if options.get("search_type"):
+            self._replace_options(self.search_type, options["search_type"])
+        parent = self.parent()
+        remember = getattr(parent, "_remember_portal_options", None)
+        if callable(remember):
+            remember(options)
 
     def _load(self, case):
         self._select(self.bench, str(case.get("bench") or ""))
@@ -265,9 +359,17 @@ class GSTATCaseDialog(QDialog):
         self.notes.setPlainText(str(case.get("notes") or ""))
 
     def value(self) -> dict:
+        bench_value = self.bench.currentData()
+        bench_label = self.bench.currentText().strip()
+        # A bench typed into the editable combo is sent by label; the fetcher
+        # resolves labels against the live portal form.
+        if self.bench.isEditable() and bench_label != (
+                self.bench.itemText(self.bench.currentIndex()) if self.bench.currentIndex() >= 0
+                else ""):
+            bench_value = bench_label
         return {
-            "bench": self.bench.currentData(),
-            "bench_label": self.bench.currentText(),
+            "bench": bench_value or bench_label,
+            "bench_label": bench_label,
             "case_type": self.case_type.currentData(),
             "case_type_label": self.case_type.currentText(),
             "search_type": self.search_type.currentData(),
@@ -448,7 +550,7 @@ class GSTATCasesView(QWidget):
         self._sync_state_button()
 
     def add_case(self):
-        dlg = GSTATCaseDialog(self)
+        dlg = GSTATCaseDialog(self, options=self._store.gstat_form_options())
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         v = dlg.value()
@@ -478,7 +580,8 @@ class GSTATCasesView(QWidget):
         case = self._selected_case()
         if not case:
             return
-        dlg = GSTATCaseDialog(self, case=case)
+        dlg = GSTATCaseDialog(self, case=case,
+                              options=self._store.gstat_form_options())
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         v = dlg.value()
@@ -513,6 +616,8 @@ class GSTATCasesView(QWidget):
             year=case.get("year") or "",
             search_type=case.get("search_type") or "filing_no",
             search_value=case.get("search_value") or "",
+            # Same polite attempt cap and pacing as the ITAT tab.
+            max_attempts=6, pace_ms=3000, wall_limit_s=240, headless=True,
         )
         self.status_lbl.setText(f"Fetching {case.get('filing_no') or case.get('search_value', '')}...")
         self.btn_fetch.setEnabled(False)
@@ -522,8 +627,24 @@ class GSTATCasesView(QWidget):
         self._worker.finished.connect(lambda res: self._on_fetch_done(case["id"], res))
         self._worker_thread.start()
 
+    def _remember_portal_options(self, options):
+        """Cache the portal dropdown lists so the next dialog opens current."""
+        try:
+            self._store.save_gstat_form_options(options)
+        except Exception as exc:
+            self.status_lbl.setText(f"Benches refreshed (not cached: {exc})")
+            return
+        count = len(options.get("bench") or [])
+        self.status_lbl.setText(f"Loaded {count} benches from the portal.")
+
     def _on_fetch_done(self, case_id, res):
         self.btn_fetch.setEnabled(True)
+        options = res.get("options") if isinstance(res, dict) else None
+        if res.get("ok") and isinstance(options, dict) and options.get("bench"):
+            try:
+                self._store.save_gstat_form_options(options)
+            except Exception:
+                pass
         if not res.get("ok"):
             self.status_lbl.setText(f"Fetch failed: {res.get('reason')}")
             QMessageBox.warning(self, "GSTAT fetch failed", str(res.get("reason")))

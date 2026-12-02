@@ -77,8 +77,11 @@ SEARCH_TYPE_OPTIONS = [("filing no", "1"), ("case number", "3")]
 _CAPTCHA_RE = re.compile(r"^[A-Za-z0-9]{6}$")
 
 
-def _resolve_option(options: list[tuple[str, str]], value) -> str:
-    """Map a label (case/space-insensitive) or a raw select value to its value."""
+def _match_option(options: list[tuple[str, str]], value) -> str:
+    """Map a label (case/space-insensitive) or a raw select value to its value.
+
+    Returns ``""`` when nothing matches, so callers can tell a hit from a miss.
+    """
     v = str(value or "").strip()
     if not v:
         return ""
@@ -92,7 +95,53 @@ def _resolve_option(options: list[tuple[str, str]], value) -> str:
     for label, val in options:
         if norm and norm in re.sub(r"[^a-z0-9]", "", label.lower()):
             return val
-    return v
+    return ""
+
+
+def _resolve_option(options: list[tuple[str, str]], value) -> str:
+    """Like :func:`_match_option` but passes an unknown value through unchanged."""
+    v = str(value or "").strip()
+    return _match_option(options, v) or v
+
+
+def _resolve_portal_option(live: list[tuple[str, str]], value,
+                           fallback: list[tuple[str, str]]) -> str:
+    """Resolve a stored bench/case-type/search-type against the live form.
+
+    The live dropdown is authoritative, so a bench the portal has added or
+    relabelled resolves without a code change. A value saved under an older
+    scheme (e.g. a raw id whose label changed) is first mapped back to its
+    label through ``fallback`` and then looked up live. ``""`` means the value
+    is not on the form at all, which is reported instead of submitting it.
+    """
+    v = str(value or "").strip()
+    if not v:
+        return ""
+    if live:
+        hit = _match_option(live, v)
+        if hit:
+            return hit
+        for label, val in fallback:
+            if str(val) == v:
+                hit = _match_option(live, label)
+                if hit:
+                    return hit
+                break
+        # Not on the live form: report it rather than submitting a stale value.
+        return ""
+    return _match_option(fallback, v) or v
+
+
+def _normalise_options(raw) -> list[tuple[str, str]]:
+    """Coerce a JS ``[[label, value], ...]`` payload into option tuples."""
+    out: list[tuple[str, str]] = []
+    for item in raw or []:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            continue
+        label, value = str(item[0] or "").strip(), str(item[1] or "").strip()
+        if value:
+            out.append((label or value, value))
+    return out
 
 
 def _read_captcha(png: bytes) -> dict:
@@ -170,6 +219,59 @@ def _row_from_result(item: dict) -> dict:
     }
 
 
+async def _read_form_options(page) -> dict:
+    """Read the search form's dropdowns as ``{"bench": [...], ...}`` tuples.
+
+    The form is the authority for valid bench/case-type/search-type values.
+    A failure here is not fatal: an empty list makes the caller fall back to
+    the bundled ``*_OPTIONS`` lists.
+    """
+    script = """sel => {
+        const el = document.querySelector(sel);
+        if (!el) return [];
+        return Array.from(el.options)
+            .filter(o => o.value)
+            .map(o => [o.text.trim(), String(o.value).trim()]);
+    }"""
+    out = {"bench": [], "case_type": [], "search_type": []}
+    for key, sel in (("bench", "#location_dropdown"),
+                     ("case_type", "#case_type_dropdown"),
+                     ("search_type", "#search_type_dropdown")):
+        try:
+            out[key] = _normalise_options(await page.evaluate(script, sel))
+        except Exception:
+            out[key] = []
+    return out
+
+
+async def fetch_gstat_form_options(*, wall_limit_s: int = 120,
+                                   headless: bool = True) -> dict:
+    """Return the portal's live bench / case-type / search-type dropdowns.
+
+    Used to refresh the Add Case dialog (and the cached copy) when the portal
+    adds a bench, without running a search or spending a captcha attempt.
+    Returns ``{"ok", "reason", "options"}``; ``ok`` is False when the form
+    could not be read, in which case ``options`` holds empty lists.
+    """
+    empty = {"bench": [], "case_type": [], "search_type": []}
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=headless)
+        try:
+            page = await browser.new_page(ignore_https_errors=True)
+            await page.goto(CASE_STATUS_URL, wait_until="domcontentloaded",
+                            timeout=min(60000, max(10000, wall_limit_s * 1000)))
+            await page.wait_for_selector("#location_dropdown", timeout=30000)
+            options = await _read_form_options(page)
+        except Exception as exc:
+            return {"ok": False, "reason": f"error:{exc.__class__.__name__}",
+                    "options": empty}
+        finally:
+            await browser.close()
+    if not options["bench"]:
+        return {"ok": False, "reason": "no-benches", "options": options}
+    return {"ok": True, "reason": "result", "options": options}
+
+
 async def fetch_gstat_case_status(*, bench, case_type, year, search_type, search_value,
                                   max_attempts: int = 6, pace_ms: int = 3500,
                                   wall_limit_s: int = 240, headless: bool = True,
@@ -177,10 +279,14 @@ async def fetch_gstat_case_status(*, bench, case_type, year, search_type, search
     """Search GSTAT case status and return the next hearing for each match.
 
     ``bench`` accepts the portal label (e.g. ``"Delhi"``) or its value;
-    ``case_type``/``search_type`` are likewise label-or-value. ``year`` is the
-    filing year. Returns ``{"ok", "reason", "rows"}`` where each row has
-    ``name``, ``next_hearing``, ``court``, ``status``, ``filing_no``, ``case_no``
-    and ``stage``.
+    ``case_type``/``search_type`` are likewise label-or-value, and all three are
+    resolved against the live form once it loads (the bundled lists are only a
+    fallback), so a bench the portal adds later is accepted without a code
+    change. ``year`` is the filing year. Returns
+    ``{"ok", "reason", "rows", "options"}`` where each row has ``name``,
+    ``next_hearing``, ``court``, ``status``, ``filing_no``, ``case_no`` and
+    ``stage``, and ``options`` carries the live ``bench`` / ``case_type`` /
+    ``search_type`` lists for the case dialog to cache.
 
     The captcha attempt budget is ``max_attempts`` (<= 6), paced by ``pace_ms``
     (>= 3000), under a wall-clock guard of ``wall_limit_s``. A code is only
@@ -191,16 +297,8 @@ async def fetch_gstat_case_status(*, bench, case_type, year, search_type, search
     max_attempts = max(1, min(int(max_attempts or 1), 6))
     pace_ms = max(int(pace_ms or 0), 3000)
 
-    location_id = _resolve_option(LOCATION_OPTIONS, bench)
-    type_id = _resolve_option(CASE_TYPE_OPTIONS, case_type)
-    search_id = _resolve_option(SEARCH_TYPE_OPTIONS, search_type)
     year_str = re.sub(r"\D", "", str(year or "")) or str(time.localtime().tm_year)
     value = str(search_value or "").strip()
-
-    missing = [n for n, v in (("bench", location_id), ("case_type", type_id),
-                              ("search_type", search_id), ("search_value", value)) if not v]
-    if missing:
-        return {"ok": False, "reason": "missing-" + "-".join(missing), "rows": []}
 
     dialogs: list[str] = []
 
@@ -219,6 +317,20 @@ async def fetch_gstat_case_status(*, bench, case_type, year, search_type, search
             page.on("dialog", on_dialog)
             await page.goto(CASE_STATUS_URL, wait_until="domcontentloaded", timeout=60000)
             await page.wait_for_selector("#captcha_input", timeout=30000)
+            options = await _read_form_options(page)
+            location_id = _resolve_portal_option(options["bench"], bench,
+                                                 LOCATION_OPTIONS)
+            type_id = _resolve_portal_option(options["case_type"], case_type,
+                                             CASE_TYPE_OPTIONS)
+            search_id = _resolve_portal_option(options["search_type"], search_type,
+                                               SEARCH_TYPE_OPTIONS)
+
+            missing = [n for n, v in (("bench", location_id), ("case_type", type_id),
+                                      ("search_type", search_id),
+                                      ("search_value", value)) if not v]
+            if missing:
+                return {"ok": False, "reason": "missing-" + "-".join(missing),
+                        "rows": [], "options": options}
             csrf = await page.evaluate(
                 "() => document.querySelector('meta[name=\"csrf-token\"]')?.content || ''")
             headers = {
@@ -237,7 +349,8 @@ async def fetch_gstat_case_status(*, bench, case_type, year, search_type, search
 
             for attempt in range(1, max_attempts + 1):
                 if time.monotonic() - t0 > wall_limit_s:
-                    return {"ok": False, "reason": "wall-limit", "rows": []}
+                    return {"ok": False, "reason": "wall-limit", "rows": [],
+                            "options": options}
                 dialogs.clear()
                 try:
                     resp = await context.request.get(
@@ -296,10 +409,13 @@ async def fetch_gstat_case_status(*, bench, case_type, year, search_type, search
                 results = payload.get("result") if isinstance(payload, dict) else None
                 results = [r for r in (results or []) if isinstance(r, dict)]
                 if not results:
-                    return {"ok": True, "reason": "no-record", "rows": []}
+                    return {"ok": True, "reason": "no-record", "rows": [],
+                            "options": options}
                 rows = [_row_from_result(item) for item in results]
-                return {"ok": True, "reason": "result", "rows": rows}
+                return {"ok": True, "reason": "result", "rows": rows,
+                        "options": options}
 
-            return {"ok": False, "reason": "exhausted", "rows": []}
+            return {"ok": False, "reason": "exhausted", "rows": [],
+                    "options": options}
         finally:
             await browser.close()

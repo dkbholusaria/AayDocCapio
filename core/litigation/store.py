@@ -26,6 +26,8 @@ Storage shape (schema 2)::
       "history": {"<case_uid>": [ {"ts", "action", "label"}, ... ]},
       "itat_cases":  [ {manual ITAT case record...} ],
       "gstat_cases": [ {manual GSTAT case record...} ],
+      "gstat_form_options": {"bench": [...], "case_type": [...],
+                             "search_type": [...], "fetched": "DD-Mon-YYYY HH:MM"},
     }
 
 Schema 1 (no ``history`` key) loads unchanged: ``_normalise`` only fills the
@@ -71,6 +73,7 @@ def _empty() -> dict:
         "history": {},
         "itat_cases": [],
         "gstat_cases": [],
+        "gstat_form_options": {},
     }
 
 
@@ -92,6 +95,8 @@ def _normalise(raw) -> dict:
         data["itat_cases"] = [c for c in raw["itat_cases"] if isinstance(c, dict)]
     if isinstance(raw.get("gstat_cases"), list):
         data["gstat_cases"] = [c for c in raw["gstat_cases"] if isinstance(c, dict)]
+    if isinstance(raw.get("gstat_form_options"), dict):
+        data["gstat_form_options"] = raw["gstat_form_options"]
     # Schema 1 -> 2 migration: the payload only gains ``history``; the default
     # (an empty dict) is the whole migration, nothing existing is dropped.
     if isinstance(raw.get("history"), dict):
@@ -480,6 +485,42 @@ class LitigationStore:
         data["gstat_cases"] = new_rows
         self.save(data)
         return True
+
+    def gstat_form_options(self) -> dict:
+        """Last bench / case-type / search-type lists read from the portal.
+
+        Empty until the first successful read; the view falls back to its
+        bundled lists until then.
+        """
+        rows = self.get().get("gstat_form_options")
+        out = {}
+        if isinstance(rows, dict):
+            for key in ("bench", "case_type", "search_type"):
+                opts = rows.get(key)
+                out[key] = [
+                    (str(o[0]), str(o[1])) for o in (opts or [])
+                    if isinstance(o, (list, tuple)) and len(o) == 2
+                ]
+        return {
+            "bench": out.get("bench", []),
+            "case_type": out.get("case_type", []),
+            "search_type": out.get("search_type", []),
+            "fetched": str(rows.get("fetched") or "") if isinstance(rows, dict) else "",
+        }
+
+    def save_gstat_form_options(self, options: dict) -> dict:
+        """Persist the portal dropdown lists (``{"bench"/"case_type"/... : [...]}``)."""
+        data = self.get()
+        kept = {}
+        for key in ("bench", "case_type", "search_type"):
+            kept[key] = [
+                [str(o[0]), str(o[1])] for o in (options.get(key) or [])
+                if isinstance(o, (list, tuple)) and len(o) == 2
+            ]
+        kept["fetched"] = datetime.now().strftime(_TS_FMT)
+        data["gstat_form_options"] = kept
+        self.save(data)
+        return kept
 
     # -- matters ---------------------------------------------------------
 

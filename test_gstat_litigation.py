@@ -67,6 +67,26 @@ def test_gstat_case_and_hearing_event():
         tmp.cleanup()
 
 
+def test_gstat_form_options_cache_round_trip():
+    tmp, store = _store()
+    try:
+        assert store.gstat_form_options()["bench"] == []
+        saved = store.save_gstat_form_options({
+            "bench": [("Delhi", "7"), ("Agra", "40")],
+            "case_type": [("Appeal", "1")],
+            "search_type": [("Filing No", "1")],
+        })
+        assert saved["bench"] == [["Delhi", "7"], ["Agra", "40"]]
+        cached = store.gstat_form_options()
+        assert cached["bench"] == [("Delhi", "7"), ("Agra", "40")]
+        assert cached["case_type"] == [("Appeal", "1")]
+        assert cached["fetched"]
+        # The cache is independent of the saved cases.
+        assert store.gstat_cases() == []
+    finally:
+        tmp.cleanup()
+
+
 def test_gstat_blank_hearing_has_no_event():
     tmp, store = _store()
     try:
