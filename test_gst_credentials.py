@@ -446,3 +446,209 @@ def test_csv_import_reports_duplicate_gst_username_instead_of_overwriting():
         assert len(errors) == 1 and "already exists" in errors[0]
         clients = v.get_all_assessees()
         assert [c["name"] for c in clients] == ["Sample Pvt Ltd"]
+
+
+# ── B-52: the same rules hold for TDS-only clients ──────────────────────────
+
+def _add_tds_only(v, name, username, tan="", password="testpass"):
+    return v.add_update_assessee(name, tan, "", "", tds_username=username,
+                                 tds_password=password, email="client@example.com",
+                                 group="Sample Group", enable_income_tax=False,
+                                 enable_gst=False, enable_tds=True)
+
+
+def test_two_tds_only_clients_without_a_tan_both_survive():
+    """A TDS-only client can have no TAN and no PAN — the same blank-ID trap
+    that hit GST-only clients must not collapse two of them either."""
+    with tempfile.TemporaryDirectory() as tmp:
+        v = _vault(tmp)
+        first = _add_tds_only(v, "Sample Deductor", "TDSUSER01")
+        second = _add_tds_only(v, "Test User", "TDSUSER02")
+
+        clients = v.get_all_assessees()
+        assert len(clients) == 2 and first != second
+        by_user = {c["tds_username"]: c for c in clients}
+        assert set(by_user) == {"TDSUSER01", "TDSUSER02"}
+        assert (by_user["TDSUSER01"]["name"], by_user["TDSUSER01"]["group"],
+                by_user["TDSUSER01"]["email"]) == (
+            "Sample Deductor", "Sample Group", "client@example.com")
+        assert by_user["TDSUSER02"]["name"] == "Test User"
+        assert credential_sources(by_user["TDSUSER01"]) == ["TDS"]
+
+
+def test_two_tds_clients_with_the_same_tan_but_different_logins_are_refused():
+    """A TAN identifies one deductor. Handing the same TAN to a second client
+    with a different TDS login would silently replace the first — refuse it
+    and point the user at Edit Client."""
+    with tempfile.TemporaryDirectory() as tmp:
+        v = _vault(tmp)
+        _add_tds_only(v, "Sample Deductor", "TDSUSER01", tan="ABCD12345E")
+        try:
+            _add_tds_only(v, "Test User", "TDSUSER02", tan="ABCD12345E")
+        except ValueError as e:
+            msg = str(e)
+            assert "ABCD12345E" in msg and "already exists" in msg
+            assert "Sample Deductor" in msg and "TDS username" in msg
+        else:
+            raise AssertionError("same TAN with a different login should be refused")
+
+        clients = v.get_all_assessees()
+        assert len(clients) == 1
+        assert (clients[0]["name"], clients[0]["tds_username"]) == (
+            "Sample Deductor", "TDSUSER01")
+
+
+def test_two_pan_clients_with_the_same_pan_but_different_gst_logins_are_refused():
+    with tempfile.TemporaryDirectory() as tmp:
+        v = _vault(tmp)
+        v.add_update_assessee("Sample Client", "AABCP1234F", "01-01-1980", "testpass",
+                              gst_username="GSTLOGIN01", gst_password="testpass",
+                              enable_income_tax=True, enable_gst=True,
+                              enable_tds=False)
+        try:
+            v.add_update_assessee("Test User", "AABCP1234F", "01-01-1980", "testpass",
+                                  gst_username="GSTLOGIN02", gst_password="testpass",
+                                  enable_income_tax=True, enable_gst=True,
+                                  enable_tds=False)
+        except ValueError as e:
+            assert "AABCP1234F" in str(e) and "GST username" in str(e)
+        else:
+            raise AssertionError("same PAN with a different GST login should be refused")
+        assert len(v.get_all_assessees()) == 1
+
+
+def test_same_pan_and_same_login_still_updates_the_client():
+    """The normal re-save path is untouched."""
+    with tempfile.TemporaryDirectory() as tmp:
+        v = _vault(tmp)
+        v.add_update_assessee("Sample Client", "AABCP1234F", "01-01-1980", "testpass",
+                              gst_username="GSTLOGIN01", gst_password="testpass")
+        v.add_update_assessee("Sample Client Renamed", "AABCP1234F", "01-01-1980",
+                              "testpass", gst_username="GSTLOGIN01",
+                              gst_password="testpass")
+        clients = v.get_all_assessees()
+        assert len(clients) == 1
+        assert clients[0]["name"] == "Sample Client Renamed"
+
+
+def test_adding_a_client_with_an_existing_tds_username_is_refused():
+    with tempfile.TemporaryDirectory() as tmp:
+        v = _vault(tmp)
+        _add_tds_only(v, "Sample Deductor", "TDSUSER01")
+        try:
+            _add_tds_only(v, "Test User", "TDSUSER01")
+        except ValueError as e:
+            msg = str(e)
+            assert "TDS username" in msg and "already exists" in msg
+            assert "Sample Deductor" in msg
+        else:
+            raise AssertionError("duplicate TDS username should be refused")
+        assert [c["name"] for c in v.get_all_assessees()] == ["Sample Deductor"]
+
+
+def test_duplicate_tds_username_check_ignores_case_and_spaces():
+    with tempfile.TemporaryDirectory() as tmp:
+        v = _vault(tmp)
+        _add_tds_only(v, "Sample Deductor", "TDSUSER01")
+        try:
+            _add_tds_only(v, "Test User", " tdsuser01 ")
+        except ValueError as e:
+            assert "already exists" in str(e)
+        else:
+            raise AssertionError("case-different duplicate should be refused")
+
+
+def test_editing_a_client_keeps_its_own_tds_username():
+    with tempfile.TemporaryDirectory() as tmp:
+        v = _vault(tmp)
+        cid = _add_tds_only(v, "Sample Deductor", "TDSUSER01")
+        v.add_update_assessee("Sample Deductor Renamed", "", "", "", assessee_id=cid,
+                              tds_username="TDSUSER01", tds_password="testpass",
+                              enable_income_tax=False, enable_gst=False,
+                              enable_tds=True)
+        clients = v.get_all_assessees()
+        assert len(clients) == 1
+        assert clients[0]["name"] == "Sample Deductor Renamed"
+
+
+def test_gst_and_tds_are_checked_independently():
+    """A GST-only client and a TDS-only client may share a name; each username
+    is checked against its own portal only."""
+    with tempfile.TemporaryDirectory() as tmp:
+        v = _vault(tmp)
+        _add_gst_only(v, "Sample Pvt Ltd", "SAMEUSER01")
+        _add_tds_only(v, "Sample Deductor", "SAMEUSER01")
+        assert len(v.get_all_assessees()) == 2
+
+
+def test_stored_username_is_checked_even_when_its_portal_is_unticked():
+    with tempfile.TemporaryDirectory() as tmp:
+        v = _vault(tmp)
+        # import-style record: TDS username kept but the TDS flow turned off
+        v.add_update_assessee("Sample Deductor", "", "", "",
+                              tds_username="TDSUSER01", tds_password="testpass",
+                              enable_income_tax=False, enable_gst=False,
+                              enable_tds=False)
+        try:
+            _add_tds_only(v, "Test User", "TDSUSER01")
+        except ValueError as e:
+            assert "already exists" in str(e)
+        else:
+            raise AssertionError("a stored login must not be given to another client")
+
+
+def test_csv_import_adds_two_different_tds_only_rows():
+    with tempfile.TemporaryDirectory() as tmp:
+        v = _vault(tmp)
+        path = os.path.join(tmp, "clients.csv")
+        with open(path, "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["Name", "PAN", "DOB", "Password",
+                        "TDS Username", "TDS Password",
+                        "Enable Income Tax", "Enable GST", "Enable TDS"])
+            w.writerow(["Sample Deductor", "", "", "", "TDSUSER01", "testpass",
+                        "No", "No", "Yes"])
+            w.writerow(["Test User", "", "", "", "TDSUSER02", "testpass",
+                        "No", "No", "Yes"])
+        added, updated, errors = v.import_bulk(path)
+        assert (added, updated, errors) == (2, 0, [])
+        by_user = {c["tds_username"]: c["name"] for c in v.get_all_assessees()}
+        assert by_user == {"TDSUSER01": "Sample Deductor", "TDSUSER02": "Test User"}
+
+
+def test_csv_import_reports_duplicate_tds_username_instead_of_overwriting():
+    with tempfile.TemporaryDirectory() as tmp:
+        v = _vault(tmp)
+        _add_tds_only(v, "Sample Deductor", "TDSUSER01")
+        path = os.path.join(tmp, "clients.csv")
+        with open(path, "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["Name", "PAN", "DOB", "Password",
+                        "TDS Username", "TDS Password",
+                        "Enable Income Tax", "Enable GST", "Enable TDS"])
+            w.writerow(["Test User", "", "", "", "TDSUSER01", "testpass",
+                        "No", "No", "Yes"])
+        added, updated, errors = v.import_bulk(path)
+        assert added == 0 and updated == 0
+        assert len(errors) == 1 and "already exists" in errors[0]
+        assert [c["name"] for c in v.get_all_assessees()] == ["Sample Deductor"]
+
+
+def test_resave_by_pan_with_blank_login_keeps_the_stored_logins():
+    """A save that leaves the GST/TDS boxes empty must not wipe logins that are
+    already stored for that client (B-52)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        v = _vault(tmp)
+        v.add_update_assessee("Sample Client", "AABCP1234F", "01-01-1980", "testpass",
+                              gst_username="GSTLOGIN01", gst_password="testpass",
+                              tds_username="TDSUSER01", tds_password="testpass",
+                              enable_income_tax=True, enable_gst=True,
+                              enable_tds=True)
+        v.add_update_assessee("Sample Client", "AABCP1234F", "01-01-1980", "newpass",
+                              enable_income_tax=True, enable_gst=True,
+                              enable_tds=True)
+        c = v.get_all_assessees()[0]
+        assert len(v.get_all_assessees()) == 1
+        assert c["password"] == "newpass"
+        assert (c["gst_username"], c["gst_password"]) == ("GSTLOGIN01", "testpass")
+        assert (c["tds_username"], c["tds_password"]) == ("TDSUSER01", "testpass")

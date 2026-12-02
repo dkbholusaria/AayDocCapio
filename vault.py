@@ -315,18 +315,55 @@ class VaultManager:
             "enable_tds": tds_on,
         }
 
+        # Which existing record, if any, this save refers to. Worked out before
+        # the duplicate check so a plain re-save (same PAN and same login) is
+        # recognised as an update of that very client.
+        target = None
+        if assessee_id:
+            for a in raw_data["assessees"]:
+                if a.get("id") == assessee_id:
+                    target = a
+                    break
+        elif pan:
+            for a in raw_data["assessees"]:
+                if a.get("pan") == pan:
+                    target = a
+                    break
+
         # A portal login identifies one client. Refuse to hand the same GST or
         # TDS username to a second record — otherwise two clients would drive
         # the same portal account and the last save would silently win (B-52).
-        for field, value, label in (("gst_username", gst_username if gst_on else "", "GST"),
-                                    ("tds_username", tds_username if tds_on else "", "TDS")):
-            other = self._login_owner(raw_data, field, value, exclude_id=assessee_id)
+        # The login is checked whenever one is supplied, not only when its
+        # portal is ticked: a stored login still belongs to exactly one client
+        # (an import can carry a username with its flag set to No).
+        for field, value, label in (("gst_username", gst_username, "GST"),
+                                    ("tds_username", tds_username, "TDS")):
+            other = self._login_owner(
+                raw_data, field, value,
+                exclude_id=(target or {}).get("id") or assessee_id)
             if other is not None:
                 raise ValueError(
                     f'A client with the {label} username "{value}" already '
                     f'exists — {other.get("name") or "unnamed client"}.\n\n'
                     "Use Edit Client to update that client, or enter a "
                     f"different {label} username.")
+
+        # The same PAN / TAN is one client, but it must not quietly swap a
+        # portal login that client already has — a genuine change of login goes
+        # through Edit Client (B-52: the same silent-overwrite trap that hit
+        # GST-only clients). A blank incoming login leaves the stored one alone.
+        if target is not None and not assessee_id:
+            for field, incoming, label in (("gst_username", gst_username, "GST"),
+                                           ("tds_username", tds_username, "TDS")):
+                stored = self._login_key(target.get(field, ""))
+                wanted = self._login_key(incoming)
+                if stored and wanted and stored != wanted:
+                    raise ValueError(
+                        f'A client with the PAN / TAN "{pan}" already '
+                        f'exists — {target.get("name") or "unnamed client"}, '
+                        f"with a different {label} username.\n\n"
+                        "Use Edit Client to change that client, or check the "
+                        "details you entered.")
 
         found = False
         if assessee_id:
@@ -368,6 +405,14 @@ class VaultManager:
                         bool(a.get("credential_invalid", False))
                         if self.decrypt_password(a.get("password_enc", "")) == password
                         else False)
+                    # A save with the login field left empty keeps the login
+                    # already stored, rather than wiping it (B-52).
+                    if not gst_username:
+                        gst_username = a.get("gst_username", "")
+                        gst_password_enc = a.get("gst_password_enc", "")
+                    if not tds_username:
+                        tds_username = a.get("tds_username", "")
+                        tds_password_enc = a.get("tds_password_enc", "")
                     raw_data["assessees"][i] = {
                         "id": assessee_id,
                         "name": name.strip(),
