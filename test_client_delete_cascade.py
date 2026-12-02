@@ -708,22 +708,26 @@ def test_delete_clients_rejects_conflicting_modes(env):
 
 def test_gst_only_client_keyed_by_username(env):
     _, root, vault, ids = env
+    # The GST-only client needs its own portal login: one login belongs to one
+    # client (B-52), so it cannot reuse the login seeded on client A.
+    own_user = "GSTLOGIN02"
+    own_uid = f"gst:{own_user}:01"
     gst_id = vault.add_update_assessee(
-        "GST Only", "", "", "", gst_username=GST_USER, gst_password="testpass",
+        "GST Only", "", "", "", gst_username=own_user, gst_password="testpass",
         enable_income_tax=False, enable_gst=True, enable_tds=False)
     vault.update_setting("litigation", {
         "schema": 1,
-        "cases": {GST_UID: {"closed": True}},
-        "matters": [{"id": "m_g", "client_pan": GST_USER, "title": "GST matter"}],
+        "cases": {own_uid: {"closed": True}},
+        "matters": [{"id": "m_g", "client_pan": own_user, "title": "GST matter"}],
         "fee": [{"id": "f_g", "matter_id": "m_g"}],
     })
-    _write_meta(root, f"{GST_USER}-GST Only",
+    _write_meta(root, f"{own_user}-GST Only",
                 [{"index": 1, "ref_id": "A", "issued_on": "01-Jan-2026"}])
     report = delete_clients(vault, [gst_id], root=root)[0]
     assert report.roster_removed
     lit = vault.get_setting("litigation")
     assert lit["cases"] == {} and lit["matters"] == [] and lit["fee"] == []
-    assert not os.path.exists(os.path.join(root, f"{GST_USER}-GST Only"))
+    assert not os.path.exists(os.path.join(root, f"{own_user}-GST Only"))
 
 
 def test_folder_belonging_to_child_pan_left_untouched(env):

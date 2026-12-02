@@ -117,6 +117,11 @@ To force a fresh copy of a document, delete that file from the client folder and
 - **A popup that cannot be closed is removed safely** before moving on, and the next proceeding is opened with a retry and a direct fallback click
 - **A proceeding that still cannot be opened keeps the documents already downloaded for it**, and an empty order popup no longer records an order that points at an empty folder
 
+#### Adding a GST-only client no longer overwrites the previous one (#52)
+- **Every new GST-only client now gets its own entry** — clients with no PAN were being matched to each other, so the second GST-only client replaced the first, taking its GST login, password, group and email with it
+- **A GST or TDS login that is already in use is now refused with a clear message** naming the client that owns it, instead of silently taking the login over; editing a client keeps its own login
+- **Bulk import follows the same rule** — two different GST-only rows in one file are now both added (previously the second was reported as an "update" and replaced the first), and a row whose login already exists is listed as an error for that row only
+
 #### Real client details removed from the codebase, docs and examples (#25)
 - **All examples, placeholders, sample mockups, tests and docs now use clearly fake data** — no real client name, username, company name, TAN, PAN, GSTIN, email or password appears anywhere in the repository or its history going forward
 - **Approved placeholders are standardised** — names `Sample Client` / `Sample Pvt Ltd` / `Test User`, PAN `AABCP1234F`, TAN `ABCD12345E`, GST username `GSTLOGIN01`, email `client@example.com`, and only obvious test passwords such as `testpass`

@@ -304,3 +304,145 @@ def test_imported_gst_only_row_carries_no_income_tax_tag():
         added, updated, errors = v.import_bulk(path)
         assert (added, errors) == (1, [])
         assert credential_sources(v.get_all_assessees()[0]) == ["GST"]
+
+
+# ── B-52: a new GST-only client must not overwrite the previous one ─────────
+
+def _add_gst_only(v, name, username):
+    return v.add_update_assessee(name, "", "", "", gst_username=username,
+                                 gst_password="testpass", email="client@example.com",
+                                 group="Sample Group", enable_income_tax=False,
+                                 enable_gst=True, enable_tds=False)
+
+
+def test_two_gst_only_clients_added_in_a_row_both_survive():
+    """The reported bug: adding a GST-only client used to replace the last one."""
+    with tempfile.TemporaryDirectory() as tmp:
+        v = _vault(tmp)
+        v.add_update_assessee("Sample Client", "AABCP1234F", "01-01-1980",
+                              "testpass", enable_income_tax=True,
+                              enable_gst=False, enable_tds=False)
+        first = _add_gst_only(v, "Sample Pvt Ltd", "GSTLOGIN01")
+        second = _add_gst_only(v, "Test User", "GSTLOGIN02")
+
+        clients = v.get_all_assessees()
+        assert len(clients) == 3
+        assert first != second
+        by_user = {c["gst_username"]: c for c in clients}
+        assert set(by_user) == {"", "GSTLOGIN01", "GSTLOGIN02"}
+        # each keeps its own name, group, email and password
+        one = by_user["GSTLOGIN01"]
+        assert (one["name"], one["gst_password"], one["group"],
+                one["email"]) == ("Sample Pvt Ltd", "testpass",
+                                  "Sample Group", "client@example.com")
+        assert by_user["GSTLOGIN02"]["name"] == "Test User"
+        # the PAN client is untouched
+        assert by_user[""]["name"] == "Sample Client"
+
+
+def test_adding_a_client_with_an_existing_gst_username_is_refused():
+    with tempfile.TemporaryDirectory() as tmp:
+        v = _vault(tmp)
+        _add_gst_only(v, "Sample Pvt Ltd", "GSTLOGIN01")
+        try:
+            _add_gst_only(v, "Test User", "GSTLOGIN01")
+        except ValueError as e:
+            msg = str(e)
+            assert "already exists" in msg
+            assert "GSTLOGIN01" in msg
+            # names the client that owns the login, so the user can find it
+            assert "Sample Pvt Ltd" in msg
+        else:
+            raise AssertionError("duplicate GST username should be refused")
+
+        clients = v.get_all_assessees()
+        assert [c["name"] for c in clients] == ["Sample Pvt Ltd"]
+        assert clients[0]["gst_username"] == "GSTLOGIN01"
+
+
+def test_duplicate_gst_username_check_ignores_case_and_spaces():
+    with tempfile.TemporaryDirectory() as tmp:
+        v = _vault(tmp)
+        _add_gst_only(v, "Sample Pvt Ltd", "GSTLOGIN01")
+        try:
+            _add_gst_only(v, "Test User", "  gstlogin01 ")
+        except ValueError as e:
+            assert "already exists" in str(e)
+        else:
+            raise AssertionError("case-different duplicate should be refused")
+
+
+def test_editing_a_client_keeps_its_own_gst_username():
+    with tempfile.TemporaryDirectory() as tmp:
+        v = _vault(tmp)
+        cid = _add_gst_only(v, "Sample Pvt Ltd", "GSTLOGIN01")
+        # re-saving the same client with its own username is not a duplicate
+        v.add_update_assessee("Sample Pvt Ltd Renamed", "", "", "", assessee_id=cid,
+                              gst_username="GSTLOGIN01", gst_password="testpass",
+                              enable_income_tax=False, enable_gst=True,
+                              enable_tds=False)
+        clients = v.get_all_assessees()
+        assert len(clients) == 1
+        assert clients[0]["name"] == "Sample Pvt Ltd Renamed"
+
+
+def test_editing_a_client_to_another_clients_gst_username_is_refused():
+    with tempfile.TemporaryDirectory() as tmp:
+        v = _vault(tmp)
+        _add_gst_only(v, "Sample Pvt Ltd", "GSTLOGIN01")
+        second = _add_gst_only(v, "Test User", "GSTLOGIN02")
+        try:
+            v.add_update_assessee("Test User", "", "", "", assessee_id=second,
+                                  gst_username="GSTLOGIN01", gst_password="testpass",
+                                  enable_income_tax=False, enable_gst=True,
+                                  enable_tds=False)
+        except ValueError as e:
+            assert "already exists" in str(e)
+        else:
+            raise AssertionError("taking another client's login should be refused")
+        by_user = {c["gst_username"]: c["name"] for c in v.get_all_assessees()}
+        assert by_user == {"GSTLOGIN01": "Sample Pvt Ltd",
+                           "GSTLOGIN02": "Test User"}
+
+
+def test_csv_import_adds_two_different_gst_only_rows():
+    with tempfile.TemporaryDirectory() as tmp:
+        v = _vault(tmp)
+        v.add_update_assessee("Sample Client", "AABCP1234F", "01-01-1980",
+                              "testpass", enable_income_tax=True,
+                              enable_gst=False, enable_tds=False)
+        path = os.path.join(tmp, "clients.csv")
+        with open(path, "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["Name", "PAN", "DOB", "Password",
+                        "GST Username", "GST Password",
+                        "Enable Income Tax", "Enable GST", "Enable TDS"])
+            w.writerow(["Sample Pvt Ltd", "", "", "", "GSTLOGIN01", "testpass",
+                        "No", "Yes", "No"])
+            w.writerow(["Test User", "", "", "", "GSTLOGIN02", "testpass",
+                        "No", "Yes", "No"])
+        added, updated, errors = v.import_bulk(path)
+        assert (added, updated, errors) == (2, 0, [])
+        by_user = {c["gst_username"]: c for c in v.get_all_assessees()}
+        assert set(by_user) == {"", "GSTLOGIN01", "GSTLOGIN02"}
+        assert by_user["GSTLOGIN01"]["name"] == "Sample Pvt Ltd"
+        assert by_user["GSTLOGIN02"]["name"] == "Test User"
+
+
+def test_csv_import_reports_duplicate_gst_username_instead_of_overwriting():
+    with tempfile.TemporaryDirectory() as tmp:
+        v = _vault(tmp)
+        _add_gst_only(v, "Sample Pvt Ltd", "GSTLOGIN01")
+        path = os.path.join(tmp, "clients.csv")
+        with open(path, "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["Name", "PAN", "DOB", "Password",
+                        "GST Username", "GST Password",
+                        "Enable Income Tax", "Enable GST", "Enable TDS"])
+            w.writerow(["Test User", "", "", "", "GSTLOGIN01", "testpass",
+                        "No", "Yes", "No"])
+        added, updated, errors = v.import_bulk(path)
+        assert added == 0 and updated == 0
+        assert len(errors) == 1 and "already exists" in errors[0]
+        clients = v.get_all_assessees()
+        assert [c["name"] for c in clients] == ["Sample Pvt Ltd"]
