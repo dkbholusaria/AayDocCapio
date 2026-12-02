@@ -1,0 +1,632 @@
+"""GST ▸ Returns workspace (F-51).
+
+Client and financial-year pickers, a report list where each report can be
+downloaded on its own, and an in-app viewer for the stored JSON/Excel.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from datetime import date
+
+from PyQt6.QtCore import QThread, Qt, QUrl, pyqtSignal
+from PyQt6.QtGui import QDesktopServices
+from PyQt6.QtWidgets import (
+    QComboBox,
+    QDialog,
+    QFrame,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from core.gst_returns.helpers import financial_year_choices, record_state
+from core.gst_returns.model import Period
+from core.gst_returns.query import (
+    client_folder,
+    find_record,
+    has_preview,
+    preview_tables,
+    records_for,
+)
+from core.gst_returns.registry import get_report, returns
+from ui._theme import _t
+from ui.eproc_ui_kit import _muted, _panel
+from ui.helpers import _btn, _lbl
+
+_MONTHS = ("April", "May", "June", "July", "August", "September",
+           "October", "November", "December", "January", "February", "March")
+
+
+def _current_fy(today: date | None = None) -> str:
+    today = today or date.today()
+    start = today.year if today.month >= 4 else today.year - 1
+    return f"{start}-{str(start + 1)[-2:]}"
+
+
+def _client_label(client: dict) -> str:
+    name = str(client.get("name") or "").strip()
+    user = str(client.get("gst_username") or "").strip()
+    return f"{name}  ({user})" if name and user else (name or user or "Client")
+
+
+def _download_root(vault) -> str:
+    root = vault.get_setting("download_root_dir", "") or ""
+    if root:
+        return root
+    try:
+        from config import _default_download_dir
+        return _default_download_dir()
+    except Exception:
+        return os.path.expanduser("~/Downloads")
+
+
+class _DownloadWorker(QThread):
+    progress = pyqtSignal(str)
+    failed = pyqtSignal(str)
+    completed = pyqtSignal(list)
+
+    def __init__(self, client: dict, client_dir: str, codes: list[str],
+                 period_keys: list[str], *, headless: bool = True,
+                 parent=None):
+        super().__init__(parent)
+        self._client = dict(client)
+        self._client_dir = client_dir
+        self._codes = list(codes)
+        self._period_keys = list(period_keys)
+        self._headless = headless
+        self._stop = False
+        self.setObjectName("GstReturnsDownload")
+
+    def stop(self) -> None:
+        self._stop = True
+
+    def run(self) -> None:
+        try:
+            results = asyncio.run(self._run())
+            self.completed.emit(results)
+        except Exception as exc:
+            self.failed.emit(str(exc)[:300])
+
+    async def _run(self) -> list[dict]:
+        from playwright.async_api import async_playwright
+        from automation.gst.login import login_gst
+        from automation.gst.returns import (
+            GstSession, download_return, period_kind,
+        )
+
+        results: list[dict] = []
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(headless=self._headless)
+            context = await browser.new_context()
+            page = await context.new_page()
+            try:
+                self.progress.emit("Signing in to the GST portal…")
+                login = await login_gst(
+                    page, self._client.get("gst_username", ""),
+                    self._client.get("gst_password", ""),
+                    lambda msg: self.progress.emit(msg))
+                if not login.get("ok") or login.get("reason") in {
+                        "credentials", "locked", "exhausted", "error"}:
+                    self.failed.emit(
+                        f"GST login did not complete ({login.get('reason')}).")
+                    return results
+
+                session = GstSession(page, log=lambda msg: self.progress.emit(msg))
+                snapshot = await session.get_json(
+                    "https://services.gst.gov.in/returns/auth/api/filingsnapshot")
+                body = snapshot.get("body") if isinstance(snapshot, dict) else {}
+                data = body.get("data") if isinstance(body, dict) else {}
+                gstin = str((data or {}).get("gstin") or "")
+                if gstin:
+                    self._client["gstin"] = gstin
+                if not await session.open_returns():
+                    self.failed.emit("Could not open the Returns dashboard.")
+                    return results
+
+                total = max(1, len(self._codes) * len(self._period_keys))
+                done = 0
+                for period_key in self._period_keys:
+                    if self._stop:
+                        break
+                    period = Period.parse(period_key, kind=period_kind(period_key))
+                    for code in self._codes:
+                        if self._stop:
+                            break
+                        done += 1
+                        definition = get_report(code)
+                        self.progress.emit(
+                            f"Fetching {definition.display} for {period.label} "
+                            f"({done}/{total})…")
+                        record = await download_return(
+                            session, self._client_dir, self._client, code, period,
+                            client_name=str(self._client.get("name") or ""))
+                        results.append({
+                            "report": definition.display,
+                            "period": period.label,
+                            "status": record.status,
+                            "message": record.error_message,
+                            "files": len(record.files),
+                        })
+                return results
+            finally:
+                await context.close()
+                await browser.close()
+
+
+class GstReportViewer(QDialog):
+    """Read-only preview of one stored return."""
+
+    def __init__(self, client_dir: str, record, parent=None):
+        super().__init__(parent)
+        self._client_dir = client_dir
+        self._record = record
+        self.setWindowTitle(f"{get_report(record.report_code).display} — {record.period_key}")
+        self.resize(980, 680)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
+
+        title = _lbl(get_report(record.report_code).display, 15, bold=True)
+        layout.addWidget(title)
+        meta = " · ".join(item for item in (
+            f"Period {record.period_key}",
+            f"FY {record.fy_key}",
+            f"Status {record.status}",
+            f"ARN {record.arn}" if record.arn else "",
+            f"{len(record.files)} file(s)") if item)
+        layout.addWidget(_muted(meta, 10))
+
+        tables = preview_tables(client_dir, record)
+        if tables:
+            tabs = QTabWidget()
+            for table in tables:
+                tabs.addTab(self._table_tab(table), table.name)
+            layout.addWidget(tabs, 1)
+        else:
+            box = QFrame()
+            box.setStyleSheet(
+                f"QFrame {{ background:{_t().bg_table_alt}; border:1px solid {_t().border};"
+                f" border-radius:8px; }}")
+            bv = QVBoxLayout(box)
+            bv.addWidget(_muted(
+                "No table preview is available for this record. Open the saved "
+                "JSON/PDF/Excel file in the system viewer.", 11))
+            layout.addWidget(box, 1)
+
+        actions = QHBoxLayout()
+        for item in record.files:
+            if item.format not in ("json", "xlsx", "pdf"):
+                continue
+            path = os.path.join(client_dir, item.rel_path.replace("/", os.sep))
+            if not os.path.isfile(path):
+                continue
+            label = f"Open {item.format.upper()}"
+            button = _btn(label, "outline", height=32)
+            button.clicked.connect(lambda _=False, p=path: self._open(p))
+            actions.addWidget(button)
+        folder = _btn("Open Folder", "outline", height=32)
+        folder.clicked.connect(self._open_folder)
+        actions.addWidget(folder)
+        actions.addStretch(1)
+        close = _btn("Close", "secondary", height=32)
+        close.clicked.connect(self.accept)
+        actions.addWidget(close)
+        layout.addLayout(actions)
+
+    def _table_tab(self, table) -> QWidget:
+        holder = QWidget()
+        layout = QVBoxLayout(holder)
+        layout.setContentsMargins(0, 6, 0, 0)
+        grid = QTableWidget()
+        grid.setColumnCount(len(table.headers))
+        grid.setHorizontalHeaderLabels(table.headers)
+        grid.setRowCount(min(len(table.rows), 1000))
+        grid.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        grid.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        grid.verticalHeader().setVisible(False)
+        grid.horizontalHeader().setSectionResizeMode(
+            QHeaderView.ResizeMode.ResizeToContents)
+        for row_index, row in enumerate(table.rows[:1000]):
+            for col, header in enumerate(table.headers):
+                value = row.get(header, "")
+                grid.setItem(row_index, col, QTableWidgetItem(str(value)))
+        layout.addWidget(grid, 1)
+        if len(table.rows) > 1000:
+            layout.addWidget(_muted(
+                f"Showing the first 1,000 of {len(table.rows)} rows. "
+                f"Open the Excel file for the full table.", 9))
+        return holder
+
+    def _open(self, path: str) -> None:
+        QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+
+    def _open_folder(self) -> None:
+        paths = [os.path.join(self._client_dir, item.rel_path.replace("/", os.sep))
+                 for item in self._record.files]
+        folder = os.path.dirname(paths[0]) if paths else self._client_dir
+        QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
+
+
+class GstReturnsPage(QWidget):
+    """GST Returns page: client, year, report list, download and preview."""
+
+    def __init__(self, vault, assessees_provider, log_callback=None, parent=None):
+        super().__init__(parent)
+        self._vault = vault
+        self._assessees_provider = assessees_provider
+        self._log = log_callback or (lambda _msg: None)
+        self._worker = None
+        self._clients: list[dict] = []
+        self._rows: list[dict] = []
+
+        self._build()
+        self.refresh()
+
+    # ------------------------------------------------------------------
+    # Build
+    # ------------------------------------------------------------------
+    def _build(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(24, 20, 24, 20)
+        outer.setSpacing(12)
+
+        outer.addWidget(_lbl("GST Returns", 15, bold=True))
+        outer.addWidget(_muted(
+            "Pick a client and financial year, then download any return on its "
+            "own. Downloaded returns stay in the client folder and open here "
+            "for reading.", 11))
+
+        filters = QFrame()
+        filters.setStyleSheet(
+            f"QFrame {{ background:{_t().bg_table_alt}; border:1px solid {_t().border};"
+            f" border-radius:8px; }}")
+        fv = QHBoxLayout(filters)
+        fv.setContentsMargins(12, 10, 12, 10)
+        fv.setSpacing(10)
+        fv.addWidget(_lbl("Client", 10, bold=True))
+        self._client_combo = QComboBox()
+        self._client_combo.setMinimumWidth(240)
+        self._client_combo.currentIndexChanged.connect(self._refresh_table)
+        fv.addWidget(self._client_combo)
+        fv.addWidget(_lbl("Financial year", 10, bold=True))
+        self._fy_combo = QComboBox()
+        self._fy_combo.setMinimumWidth(110)
+        self._fy_combo.currentIndexChanged.connect(self._on_fy_changed)
+        fv.addWidget(self._fy_combo)
+        fv.addWidget(_lbl("Period", 10, bold=True))
+        self._period_combo = QComboBox()
+        self._period_combo.setMinimumWidth(200)
+        self._period_combo.currentIndexChanged.connect(self._refresh_table)
+        fv.addWidget(self._period_combo)
+        fv.addStretch(1)
+        outer.addWidget(filters)
+
+        self._summary = _muted("", 10)
+        outer.addWidget(self._summary)
+
+        self._table = QTableWidget()
+        self._table.setColumnCount(7)
+        self._table.setHorizontalHeaderLabels(
+            ["Report", "Group", "Period", "Status", "Files", "Fetched", "Actions"])
+        self._table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self._table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self._table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
+        self._table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._table.verticalHeader().setVisible(False)
+        self._table.verticalHeader().setDefaultSectionSize(40)
+        header = self._table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft |
+                                   Qt.AlignmentFlag.AlignVCenter)
+        for col in range(1, 7):
+            header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        self._table.horizontalHeaderItem(6).setTextAlignment(
+            Qt.AlignmentFlag.AlignCenter)
+        outer.addWidget(self._table, 1)
+
+        actions = QHBoxLayout()
+        self._download_btn = _btn("Download Selected", "primary", height=34)
+        self._download_btn.clicked.connect(self._download_selected)
+        actions.addWidget(self._download_btn)
+        self._stop_btn = _btn("Stop", "outline", height=34)
+        self._stop_btn.clicked.connect(self._stop)
+        self._stop_btn.setEnabled(False)
+        actions.addWidget(self._stop_btn)
+        refresh = _btn("Refresh", "outline", height=34)
+        refresh.clicked.connect(self.refresh)
+        actions.addWidget(refresh)
+        open_root = _btn("Open Folder", "outline", height=34)
+        open_root.clicked.connect(self._open_client_folder)
+        actions.addWidget(open_root)
+        actions.addStretch(1)
+        outer.addLayout(actions)
+
+        self._progress = QProgressBar()
+        self._progress.setRange(0, 0)
+        self._progress.setVisible(False)
+        self._progress.setFixedHeight(6)
+        self._progress.setTextVisible(False)
+        outer.addWidget(self._progress)
+        self._status = _muted("", 10)
+        outer.addWidget(self._status)
+
+    # ------------------------------------------------------------------
+    # Refresh
+    # ------------------------------------------------------------------
+    def refresh(self) -> None:
+        self._load_clients()
+        self._load_years()
+        self._on_fy_changed()
+
+    def _load_clients(self) -> None:
+        current = self._client_combo.currentData()
+        self._client_combo.blockSignals(True)
+        self._client_combo.clear()
+        self._clients = []
+        for client in self._assessees_provider() or []:
+            if not (client.get("gst_username") and client.get("gst_password")):
+                continue
+            self._clients.append(client)
+            self._client_combo.addItem(_client_label(client), client)
+        self._client_combo.blockSignals(False)
+        if current is not None:
+            for index in range(self._client_combo.count()):
+                if self._client_combo.itemData(index).get("id") == current.get("id"):
+                    self._client_combo.setCurrentIndex(index)
+                    break
+
+    def _load_years(self) -> None:
+        current = self._fy_combo.currentText()
+        self._fy_combo.blockSignals(True)
+        self._fy_combo.clear()
+        for fy in financial_year_choices(date.today().year, 2017):
+            self._fy_combo.addItem(fy)
+        self._fy_combo.blockSignals(False)
+        if current:
+            index = self._fy_combo.findText(current)
+            if index >= 0:
+                self._fy_combo.setCurrentIndex(index)
+
+    def _on_fy_changed(self) -> None:
+        fy = self._fy_combo.currentText() or _current_fy()
+        current = self._period_combo.currentData()
+        self._period_combo.blockSignals(True)
+        self._period_combo.clear()
+        self._period_combo.addItem("Full year (all periods)", "full")
+        try:
+            from core.gst_returns.model import iter_periods
+            for period in iter_periods([fy], kind="month"):
+                self._period_combo.addItem(period.label, period.key)
+        except ValueError:
+            pass
+        self._period_combo.blockSignals(False)
+        if current:
+            index = self._period_combo.findData(current)
+            if index >= 0:
+                self._period_combo.setCurrentIndex(index)
+        else:
+            # Default to the current month when the FY is the running one.
+            current_fy = _current_fy()
+            if fy == current_fy:
+                key = f"{date.today().month:02d}{date.today().year}"
+                index = self._period_combo.findData(key)
+                if index >= 0:
+                    self._period_combo.setCurrentIndex(index)
+        self._refresh_table()
+
+    def _client(self) -> dict | None:
+        return self._client_combo.currentData()
+
+    def _client_dir(self) -> str:
+        client = self._client()
+        if not client:
+            return ""
+        return client_folder(_download_root(self._vault), client)
+
+    def _records_for(self, code: str) -> list:
+        client_dir = self._client_dir()
+        if not client_dir:
+            return []
+        fy = self._fy_combo.currentText()
+        period = self._period_combo.currentData()
+        if period and period != "full":
+            record = find_record(client_dir, code, period, fy)
+            return [record] if record else []
+        return records_for(client_dir, fy=fy, report_code=code)
+
+    def _refresh_table(self) -> None:
+        client = self._client()
+        fy = self._fy_combo.currentText()
+        period = self._period_combo.currentData()
+        period_label = self._period_combo.currentText()
+        self._rows = []
+        definitions = returns()
+        self._table.setRowCount(len(definitions))
+        for row, definition in enumerate(definitions):
+            records = self._records_for(definition.code)
+            latest = records[-1] if records else None
+            if period and period != "full":
+                badge, token = record_state(latest)
+                files = len(latest.files) if latest else 0
+                fetched = (latest.fetched_at or "")[:19] if latest else ""
+            else:
+                stored = len(records)
+                badge = (f"{stored} period(s) stored" if stored
+                         else "Not downloaded")
+                token = "success" if stored >= 12 else ("warning" if stored else "muted")
+                files = sum(len(record.files) for record in records)
+                fetched = max((record.fetched_at or "" for record in records),
+                              default="")[:19]
+            self._set_row(row, definition, badge, token, files, fetched,
+                          period_label if period and period != "full" else "Full year",
+                          latest)
+            self._rows.append({"definition": definition, "records": records})
+
+        if not client:
+            self._summary.setText(
+                "No GST-enabled client yet. Add a GST username and password "
+                "under Clients, then come back.")
+        else:
+            self._summary.setText(
+                f"{len(definitions)} report(s) · {client.get('name', '')} · "
+                f"FY {fy} · {period_label}. Tick reports or use Download on one row.")
+        self._download_btn.setEnabled(bool(client) and not self._running())
+
+    def _set_row(self, row: int, definition, badge: str, token: str,
+                 files: int, fetched: str, period_label: str, latest) -> None:
+        check = QTableWidgetItem(definition.display)
+        check.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
+        check.setCheckState(Qt.CheckState.Unchecked)
+        check.setData(Qt.ItemDataRole.UserRole, definition.code)
+        self._table.setItem(row, 0, check)
+        self._table.setItem(row, 1, QTableWidgetItem(
+            "Return" if definition.group == "return" else "Ledger"))
+        self._table.setItem(row, 2, QTableWidgetItem(period_label))
+        status = QTableWidgetItem(badge)
+        status.setForeground(self._status_colour(token))
+        status.setTextAlignment(Qt.AlignmentFlag.AlignLeft |
+                                Qt.AlignmentFlag.AlignVCenter)
+        self._table.setItem(row, 3, status)
+        files_item = QTableWidgetItem(str(files) if files else "—")
+        files_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._table.setItem(row, 4, files_item)
+        self._table.setItem(row, 5, QTableWidgetItem(fetched or "—"))
+        holder = QWidget()
+        layout = QHBoxLayout(holder)
+        layout.setContentsMargins(2, 2, 2, 2)
+        layout.setSpacing(4)
+        download = QPushButton("Download")
+        download.setFixedHeight(26)
+        download.setMinimumWidth(84)
+        download.clicked.connect(
+            lambda _=False, code=definition.code: self._download_codes([code]))
+        layout.addWidget(download)
+        view = QPushButton("View")
+        view.setFixedHeight(26)
+        view.setMinimumWidth(60)
+        view.setEnabled(bool(latest and has_preview(self._client_dir(), latest)))
+        view.clicked.connect(
+            lambda _=False, record=latest: self._preview(record))
+        layout.addWidget(view)
+        self._table.setCellWidget(row, 6, holder)
+        self._table.setRowHeight(row, 34)
+
+    def _status_colour(self, token: str):
+        from PyQt6.QtGui import QColor
+        t = _t()
+        return QColor({
+            "success": t.success, "warning": t.warning,
+            "error": t.error, "muted": t.text_muted,
+        }.get(token, t.text_primary))
+
+    # ------------------------------------------------------------------
+    # Download
+    # ------------------------------------------------------------------
+    def _running(self) -> bool:
+        return bool(self._worker and self._worker.isRunning())
+
+    def _selected_codes(self) -> list[str]:
+        codes = []
+        for row in range(self._table.rowCount()):
+            item = self._table.item(row, 0)
+            if item and item.checkState() == Qt.CheckState.Checked:
+                codes.append(item.data(Qt.ItemDataRole.UserRole))
+        return codes
+
+    def _download_selected(self) -> None:
+        codes = self._selected_codes()
+        if not codes:
+            QMessageBox.information(
+                self, "Select Reports",
+                "Tick at least one report, or use the Download button on a row.")
+            return
+        self._download_codes(codes)
+
+    def _download_codes(self, codes: list[str]) -> None:
+        if self._running() or not codes:
+            return
+        client = self._client()
+        if not client:
+            return
+        client_dir = self._client_dir()
+        if not client_dir:
+            QMessageBox.information(self, "No Download Folder",
+                                    "Choose a download folder in Settings first.")
+            return
+        fy = self._fy_combo.currentText()
+        period = self._period_combo.currentData()
+        if period == "full":
+            from core.gst_returns.model import iter_periods
+            period_keys = [item.key for item in iter_periods([fy], kind="month")]
+        else:
+            period_keys = [period]
+        if not period_keys:
+            return
+        self._worker = _DownloadWorker(
+            client, client_dir, codes, period_keys, parent=self)
+        self._worker.progress.connect(self._on_progress)
+        self._worker.completed.connect(self._on_finished)
+        self._worker.failed.connect(self._on_failed)
+        self._set_busy(True)
+        self._worker.start()
+
+    def _set_busy(self, busy: bool) -> None:
+        self._progress.setVisible(busy)
+        self._download_btn.setEnabled(not busy and bool(self._client()))
+        self._stop_btn.setEnabled(busy)
+        self._client_combo.setEnabled(not busy)
+        self._fy_combo.setEnabled(not busy)
+        self._period_combo.setEnabled(not busy)
+
+    def _on_progress(self, message: str) -> None:
+        self._status.setText(message)
+        self._log(message)
+
+    def _on_finished(self, results: list) -> None:
+        self._set_busy(False)
+        saved = sum(1 for item in results if item.get("status") == "ok")
+        pending = sum(1 for item in results if item.get("status") == "pending")
+        failed = len(results) - saved - pending
+        self._status.setText(
+            f"Finished: {saved} saved, {pending} generating, {failed} not saved.")
+        for item in results:
+            if item.get("status") not in ("ok", "pending"):
+                self._log(f"[GST] {item.get('report')} {item.get('period')}: "
+                          f"{item.get('status')} {item.get('message') or ''}")
+        self._refresh_table()
+
+    def _on_failed(self, message: str) -> None:
+        self._set_busy(False)
+        self._status.setText(f"Download failed: {message}")
+        self._log(f"[GST] Returns download failed: {message}")
+        QMessageBox.warning(self, "GST Returns", message)
+
+    def _stop(self) -> None:
+        if self._worker:
+            self._worker.stop()
+        self._status.setText("Stopping after the current report…")
+
+    # ------------------------------------------------------------------
+    # View / open
+    # ------------------------------------------------------------------
+    def _preview(self, record) -> None:
+        if not record:
+            return
+        dialog = GstReportViewer(self._client_dir(), record, self)
+        dialog.exec()
+
+    def _open_client_folder(self) -> None:
+        folder = self._client_dir()
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(folder))

@@ -62,7 +62,7 @@ from automation.errors import _friendly_error
 # The GST tab row (built in _mk_gst_page): Actions, Download Documents,
 # Proceedings. Tests read this constant and the label list out of app.py, so
 # adding or reordering a GST tab cannot silently open the wrong screen.
-_GST_TAB_LABELS = ("Actions", "Download Documents", "Proceedings")
+_GST_TAB_LABELS = ("Actions", "Download Documents", "Proceedings", "Returns")
 _GST_TAB_PROCEEDINGS = 2      # index of "Proceedings" in _GST_TAB_LABELS
 
 sys.path.insert(0, _bundled_dir())
@@ -3588,7 +3588,7 @@ class AayDocCapioApp(QMainWindow):
         tr = QHBoxLayout(tab_row)
         tr.setContentsMargins(24, 8, 24, 8)
         tr.setSpacing(4)
-        labels = ["Actions", "Download Documents", "Proceedings"]
+        labels = ["Actions", "Download Documents", "Proceedings", "Returns"]
         self._gst_tab_btns = []
         for i, label in enumerate(labels):
             btn = self._mk_it_tab_btn(label, 0)
@@ -3622,6 +3622,10 @@ class AayDocCapioApp(QMainWindow):
             "Notices & Orders",
             "Every downloaded GST notice, order, reply and attachment for all clients, in one place.",
             "list", lambda: self._switch_gst_tab(2)), 0, 1)
+        grid.addWidget(self._mk_action_card(
+            "Returns & Ledgers",
+            "Download GSTR-1, 2A, 2B, 3B and ledger data for a client, one report at a time.",
+            "document", lambda: self._switch_gst_tab(3)), 1, 0)
         for col in range(2):
             grid.setColumnStretch(col, 1)
         av.addLayout(grid)
@@ -3646,6 +3650,27 @@ class AayDocCapioApp(QMainWindow):
             fl = QVBoxLayout(fallback)
             fl.setContentsMargins(24, 24, 24, 24)
             fl.addWidget(_lbl("GST Proceedings view could not load.", 14, bold=True))
+            fl.addWidget(_lbl(str(exc), 11, color=_t().text_muted))
+            fl.addStretch(1)
+            self._gst_stack.addWidget(fallback)
+
+        # ── Tab 3: Returns (F-51) ────────────────────────────────────────────
+        try:
+            from ui.gst_returns import GstReturnsPage
+            self._gst_returns = GstReturnsPage(
+                self.vault,
+                lambda: getattr(self, "assessee_list", []) or [],
+                self.log,
+                self,
+            )
+            self._gst_stack.addWidget(self._gst_returns)
+        except Exception as exc:
+            self._gst_returns = None
+            self.log(f"[Error] GST Returns page failed to build: {exc}")
+            fallback = QWidget()
+            fl = QVBoxLayout(fallback)
+            fl.setContentsMargins(24, 24, 24, 24)
+            fl.addWidget(_lbl("GST Returns view could not load.", 14, bold=True))
             fl.addWidget(_lbl(str(exc), 11, color=_t().text_muted))
             fl.addStretch(1)
             self._gst_stack.addWidget(fallback)
@@ -3737,6 +3762,13 @@ class AayDocCapioApp(QMainWindow):
                     ws.refresh()
                 except Exception as exc:
                     self.log(f"[Error] GST Proceedings refresh failed: {exc}")
+        if idx == 3:
+            page = getattr(self, "_gst_returns", None)
+            if page is not None:
+                try:
+                    page.refresh()
+                except Exception as exc:
+                    self.log(f"[Error] GST Returns refresh failed: {exc}")
         label = getattr(self, "_gst_tab_btns", [])
         self._on_hub_changed("GST", label[idx].text() if idx < len(label) else "")
 
