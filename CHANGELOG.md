@@ -117,6 +117,13 @@ To force a fresh copy of a document, delete that file from the client folder and
 - **A popup that cannot be closed is removed safely** before moving on, and the next proceeding is opened with a retry and a direct fallback click
 - **A proceeding that still cannot be opened keeps the documents already downloaded for it**, and an empty order popup no longer records an order that points at an empty folder
 
+#### Adding a GST-only or TDS-only client no longer overwrites the previous one (#52)
+- **Every new GST-only or TDS-only client now gets its own entry** — clients with no PAN were being matched to each other, so a second such client replaced the first, taking its login, password, group and email with it
+- **A GST or TDS login that is already in use is now refused with a clear message** naming the client that owns it, instead of silently taking the login over; editing a client keeps its own login
+- **A PAN / TAN that already belongs to a client is never silently re-pointed** — saving the same PAN / TAN with a *different* GST or TDS login is refused and points to Edit Client, while re-saving the same client (same PAN / TAN and same login) still just updates it
+- **Saving a client with a login box left empty keeps the login already stored** instead of wiping it
+- **Bulk import follows the same rule** — two different GST-only or TDS-only rows in one file are now both added (previously the second was reported as an "update" and replaced the first), and a row whose login already exists is listed as an error for that row only
+
 #### Real client details removed from the codebase, docs and examples (#25)
 - **All examples, placeholders, sample mockups, tests and docs now use clearly fake data** — no real client name, username, company name, TAN, PAN, GSTIN, email or password appears anywhere in the repository or its history going forward
 - **Approved placeholders are standardised** — names `Sample Client` / `Sample Pvt Ltd` / `Test User`, PAN `AABCP1234F`, TAN `ABCD12345E`, GST username `GSTLOGIN01`, email `client@example.com`, and only obvious test passwords such as `testpass`

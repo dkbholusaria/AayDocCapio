@@ -112,6 +112,13 @@ To force a fresh copy of a document, delete that file from the client folder and
 - **The order popup is now given time to render** instead of being checked once, and one that cannot be closed is removed safely before moving on
 - **The next proceeding is opened with a retry**, and a proceeding that still cannot be opened keeps the documents already downloaded for it
 
+#### Adding a GST-only or TDS-only client no longer overwrites the previous one (#52)
+- **Every new GST-only or TDS-only client now gets its own entry** — clients with no PAN were being matched to each other, so a second such client replaced the first, taking its login, password, group and email with it
+- **A GST or TDS login that is already in use is now refused with a clear message** naming the client that owns it, instead of silently taking the login over; editing a client keeps its own login
+- **A PAN / TAN that already belongs to a client is never silently re-pointed** — saving the same PAN / TAN with a *different* GST or TDS login is refused and points to Edit Client, while re-saving the same client (same PAN / TAN and same login) still just updates it
+- **Saving a client with a login box left empty keeps the login already stored** instead of wiping it
+- **Bulk import follows the same rule** — two different GST-only or TDS-only rows in one file are now both added (previously the second was reported as an "update" and replaced the first), and a row whose login already exists is listed as an error for that row only
+
 #### Download Documents tab can now pick the year and run (B-1)
 - **Fixed downloads started from Income Tax ▸ Download Documents always being blocked** with "Please select at least one Assessment / Tax Year" — that tab had no year selector of its own, and the only one in the app lives on the Home screen, which isn't visible from the Income Tax hub
 - **The tab now has its own Assessment / Tax Year selector**, with the same multi-year picking and ⚙ Manage Years shortcut as Home; the two stay in step both ways, so a year chosen in either place applies everywhere

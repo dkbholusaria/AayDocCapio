@@ -243,6 +243,29 @@ class VaultManager:
             assessees.append(decrypted)
         return assessees
 
+    @staticmethod
+    def _login_key(value: str) -> str:
+        """Portal logins are compared case- and space-insensitively — the GST
+        flows already upper-case the stored username."""
+        return (value or "").strip().upper()
+
+    def _login_owner(self, raw_data: dict, field: str, value: str,
+                     exclude_id: str = None) -> dict:
+        """Return the *other* client already using ``value`` in ``field``
+        (``gst_username`` / ``tds_username``), or ``None``.
+
+        A blank value never matches, so clients without a GST/TDS login are
+        unaffected. ``exclude_id`` lets an edit keep its own username."""
+        key = self._login_key(value)
+        if not key:
+            return None
+        for a in raw_data.get("assessees", []):
+            if exclude_id and a.get("id") == exclude_id:
+                continue
+            if self._login_key(a.get(field, "")) == key:
+                return a
+        return None
+
     def add_update_assessee(self, name: str, pan: str, dob: str, password: str,
                             assessee_id: str = None, email: str = "", cc: str = "",
                             group: str = "", gst_username: str = "",
@@ -257,6 +280,11 @@ class VaultManager:
         An empty value clears the stored one — callers such as the
         Add/Edit Client dialog always pass the current field contents, so this
         stays predictable.
+
+        A GST-only (or TDS-only) client has no PAN, so a blank PAN is never
+        used to match an existing client — otherwise every new GST-only client
+        would overwrite the previous one (B-52). A GST / TDS username that is
+        already used by *another* client is rejected as "already exists".
 
         ``enable_income_tax`` / ``enable_gst`` / ``enable_tds`` record which
         portal flows the client belongs to. ``None`` means "infer from the
@@ -287,6 +315,56 @@ class VaultManager:
             "enable_tds": tds_on,
         }
 
+        # Which existing record, if any, this save refers to. Worked out before
+        # the duplicate check so a plain re-save (same PAN and same login) is
+        # recognised as an update of that very client.
+        target = None
+        if assessee_id:
+            for a in raw_data["assessees"]:
+                if a.get("id") == assessee_id:
+                    target = a
+                    break
+        elif pan:
+            for a in raw_data["assessees"]:
+                if a.get("pan") == pan:
+                    target = a
+                    break
+
+        # A portal login identifies one client. Refuse to hand the same GST or
+        # TDS username to a second record — otherwise two clients would drive
+        # the same portal account and the last save would silently win (B-52).
+        # The login is checked whenever one is supplied, not only when its
+        # portal is ticked: a stored login still belongs to exactly one client
+        # (an import can carry a username with its flag set to No).
+        for field, value, label in (("gst_username", gst_username, "GST"),
+                                    ("tds_username", tds_username, "TDS")):
+            other = self._login_owner(
+                raw_data, field, value,
+                exclude_id=(target or {}).get("id") or assessee_id)
+            if other is not None:
+                raise ValueError(
+                    f'A client with the {label} username "{value}" already '
+                    f'exists — {other.get("name") or "unnamed client"}.\n\n'
+                    "Use Edit Client to update that client, or enter a "
+                    f"different {label} username.")
+
+        # The same PAN / TAN is one client, but it must not quietly swap a
+        # portal login that client already has — a genuine change of login goes
+        # through Edit Client (B-52: the same silent-overwrite trap that hit
+        # GST-only clients). A blank incoming login leaves the stored one alone.
+        if target is not None and not assessee_id:
+            for field, incoming, label in (("gst_username", gst_username, "GST"),
+                                           ("tds_username", tds_username, "TDS")):
+                stored = self._login_key(target.get(field, ""))
+                wanted = self._login_key(incoming)
+                if stored and wanted and stored != wanted:
+                    raise ValueError(
+                        f'A client with the PAN / TAN "{pan}" already '
+                        f'exists — {target.get("name") or "unnamed client"}, '
+                        f"with a different {label} username.\n\n"
+                        "Use Edit Client to change that client, or check the "
+                        "details you entered.")
+
         found = False
         if assessee_id:
             # Update by ID
@@ -316,14 +394,25 @@ class VaultManager:
                     found = True
                     break
         else:
-            # Check if PAN already exists to update it, or treat as new
+            # Check if PAN already exists to update it, or treat as new.
+            # Only a *real* PAN can identify a client: GST-only and TDS-only
+            # clients have no PAN, and matching "" against "" made every new
+            # GST-only client overwrite the last one (B-52).
             for i, a in enumerate(raw_data["assessees"]):
-                if a.get("pan") == pan:
+                if pan and a.get("pan") == pan:
                     assessee_id = a.get("id") or str(uuid.uuid4())
                     credential_invalid = (
                         bool(a.get("credential_invalid", False))
                         if self.decrypt_password(a.get("password_enc", "")) == password
                         else False)
+                    # A save with the login field left empty keeps the login
+                    # already stored, rather than wiping it (B-52).
+                    if not gst_username:
+                        gst_username = a.get("gst_username", "")
+                        gst_password_enc = a.get("gst_password_enc", "")
+                    if not tds_username:
+                        tds_username = a.get("tds_username", "")
+                        tds_password_enc = a.get("tds_password_enc", "")
                     raw_data["assessees"][i] = {
                         "id": assessee_id,
                         "name": name.strip(),
@@ -679,7 +768,10 @@ class VaultManager:
         updated_count = 0
         errors = []
 
-        existing_pans = {a.get("pan") for a in self.get_all_assessees()}
+        # Only a real PAN identifies an existing client — a blank one must not
+        # make the next GST-only row look like an update (B-52).
+        existing_pans = {a.get("pan") for a in self.get_all_assessees()
+                         if a.get("pan")}
 
         for idx, row in enumerate(data_rows):
             row_num = idx + 2
@@ -754,7 +846,8 @@ class VaultManager:
                 if is_existing:
                     updated_count += 1
                 else:
-                    existing_pans.add(pan)
+                    if pan:
+                        existing_pans.add(pan)
                     added_count += 1
             except Exception as e:
                 errors.append(f"Row {row_num}: Error importing entry: {str(e)}")
