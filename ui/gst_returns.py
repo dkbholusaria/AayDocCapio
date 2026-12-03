@@ -63,6 +63,13 @@ def _current_fy(today: date | None = None) -> str:
     return f"{start}-{str(start + 1)[-2:]}"
 
 
+def _fy_start(fy: str) -> date:
+    try:
+        return date(int(str(fy)[:4]), 4, 1)
+    except (TypeError, ValueError):
+        return date.today()
+
+
 def _period_end(period_key: str) -> date:
     """Last day of a month period, clamped to today (ledger ranges end today)."""
     year, month = int(period_key[2:]), int(period_key[:2])
@@ -98,13 +105,15 @@ class _DownloadWorker(QThread):
 
     def __init__(self, client: dict, client_dir: str, codes: list[str],
                  period_keys: list[str], *, headless: bool = True,
-                 parent=None):
+                 full_year: bool = False, fy: str = "", parent=None):
         super().__init__(parent)
         self._client = dict(client)
         self._client_dir = client_dir
         self._codes = list(codes)
         self._period_keys = list(period_keys)
         self._headless = headless
+        self._full_year = full_year
+        self._fy = fy
         self._stop = False
         self.setObjectName("GstReturnsDownload")
 
@@ -167,17 +176,24 @@ class _DownloadWorker(QThread):
                 total = max(1, len(self._codes) * len(self._period_keys))
                 done = 0
                 meta_cache: dict = {}
+                ledger_start = (_fy_start(self._fy) if self._full_year and self._fy
+                                else None)
                 for period_key in self._period_keys:
                     _checkpoint(lambda: self._stop)
                     until = _period_end(period_key)
-                    start = date(int(period_key[2:]), int(period_key[:2]), 1)
+                    start = ledger_start or date(int(period_key[2:]),
+                                                 int(period_key[:2]), 1)
                     period = Period.parse(period_key, kind=period_kind(period_key))
                     for code in self._codes:
                         _checkpoint(lambda: self._stop)
                         done += 1
                         definition = get_report(code)
+                        if definition.is_ledger and ledger_start is not None:
+                            done_label = f"FY {self._fy}"
+                        else:
+                            done_label = period.label
                         self.progress.emit(
-                            f"Fetching {definition.display} for {period.label} "
+                            f"Fetching {definition.display} for {done_label} "
                             f"({done}/{total})…")
                         if definition.is_ledger:
                             outcomes = await download_ledger(
@@ -185,17 +201,19 @@ class _DownloadWorker(QThread):
                                 start, until)
                             ok = sum(1 for item in outcomes
                                      if item.get("status") == "ok")
-                            skipped = sum(1 for item in outcomes
-                                          if item.get("status") != "ok")
                             results.append({
                                 "report": definition.display,
-                                "period": period.label,
+                                "period": done_label,
                                 "status": "ok" if ok else (outcomes[0].get("status")
                                                            if outcomes else "failed"),
                                 "message": "" if ok else (
                                     outcomes[0].get("message", "") if outcomes else ""),
                                 "files": ok,
                             })
+                            if not ok:
+                                # The page usually needs a moment before the next
+                                # portal call; give it one after a miss.
+                                await asyncio.sleep(3)
                             continue
                         record = await download_return(
                             session, self._client_dir, self._client, code, period,
@@ -204,7 +222,7 @@ class _DownloadWorker(QThread):
                         _checkpoint(lambda: self._stop)
                         results.append({
                             "report": definition.display,
-                            "period": period.label,
+                            "period": done_label,
                             "status": record.status,
                             "message": record.error_message,
                             "files": len(record.files),
@@ -498,9 +516,10 @@ class GstReturnsPage(QWidget):
         if period and period != "full":
             record = find_record(client_dir, code, period, fy)
             if record is None:
-                # Ledger windows are named by date range, not by month.
+                # Ledger windows are named by date range: 20261001-20261031.
+                prefix = f"{period[2:]}{period[:2]}"
                 for candidate in records_for(client_dir, fy=fy, report_code=code):
-                    if candidate.period_key.startswith(period[:2] + period[2:]):
+                    if candidate.period_key.startswith(prefix):
                         record = candidate
                         break
             return [record] if record else []
@@ -685,7 +704,8 @@ class GstReturnsPage(QWidget):
         if not period_keys:
             return
         self._worker = _DownloadWorker(
-            client, client_dir, codes, period_keys, parent=self)
+            client, client_dir, codes, period_keys,
+            full_year=(period == "full"), fy=fy, parent=self)
         self._worker.progress.connect(self._on_progress)
         self._worker.completed.connect(self._on_finished)
         self._worker.failed.connect(self._on_failed)
