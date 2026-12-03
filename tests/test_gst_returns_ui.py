@@ -96,10 +96,10 @@ def test_selecting_a_stored_report_enables_view(qapp, tmp_path):
         row = next(row for row in range(page._table.rowCount())
                    if page._table.item(row, 0).text() == "GSTR-3B")
         assert page._table.item(row, 3).text() == "Downloaded"
-        holder = page._table.cellWidget(row, 6)
-        buttons = {button.text(): button for button in holder.findChildren(type(
-            page._download_btn))}
-        assert buttons["View"].isEnabled()
+        page._table.setCurrentCell(row, 0)
+        assert page._selected_code() == "GSTR3B"
+        assert page._row_record("GSTR3B") is not None
+        assert page._view_btn.isEnabled()
     finally:
         page.deleteLater()
 

@@ -320,8 +320,9 @@ class GstReturnsPage(QWidget):
             ["Report", "Group", "Period", "Status", "Files", "Fetched", "Actions"])
         self._table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self._table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self._table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
+        self._table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self._table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._table.cellDoubleClicked.connect(self._on_row_double_clicked)
         self._table.verticalHeader().setVisible(False)
         self._table.verticalHeader().setDefaultSectionSize(40)
         header = self._table.horizontalHeader()
@@ -342,6 +343,9 @@ class GstReturnsPage(QWidget):
         self._stop_btn.clicked.connect(self._stop)
         self._stop_btn.setEnabled(False)
         actions.addWidget(self._stop_btn)
+        self._view_btn = _btn("View Selected", "outline", height=34)
+        self._view_btn.clicked.connect(self._view_selected)
+        actions.addWidget(self._view_btn)
         refresh = _btn("Refresh", "outline", height=34)
         refresh.clicked.connect(self.refresh)
         actions.addWidget(refresh)
@@ -501,25 +505,14 @@ class GstReturnsPage(QWidget):
         files_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
         self._table.setItem(row, 4, files_item)
         self._table.setItem(row, 5, QTableWidgetItem(fetched or "—"))
-        holder = QWidget()
-        layout = QHBoxLayout(holder)
-        layout.setContentsMargins(2, 2, 2, 2)
-        layout.setSpacing(4)
-        download = QPushButton("Download")
-        download.setFixedHeight(26)
-        download.setMinimumWidth(84)
-        download.clicked.connect(
-            lambda _=False, code=definition.code: self._download_codes([code]))
-        layout.addWidget(download)
-        view = QPushButton("View")
-        view.setFixedHeight(26)
-        view.setMinimumWidth(60)
-        view.setEnabled(bool(latest and has_preview(self._client_dir(), latest)))
-        view.clicked.connect(
-            lambda _=False, record=latest: self._preview(record))
-        layout.addWidget(view)
-        self._table.setCellWidget(row, 6, holder)
-        self._table.setRowHeight(row, 34)
+        hint = "Double-click to download"
+        if latest and files:
+            hint = "Double-click to refresh · View Selected to open"
+        actions = QTableWidgetItem(hint)
+        actions.setTextAlignment(Qt.AlignmentFlag.AlignLeft |
+                                 Qt.AlignmentFlag.AlignVCenter)
+        actions.setFlags(Qt.ItemFlag.ItemIsEnabled)
+        self._table.setItem(row, 6, actions)
 
     def _status_colour(self, token: str):
         from PyQt6.QtGui import QColor
@@ -543,12 +536,46 @@ class GstReturnsPage(QWidget):
                 codes.append(item.data(Qt.ItemDataRole.UserRole))
         return codes
 
+    def _selected_code(self) -> str:
+        """The report code of the highlighted row, or ''."""
+        row = self._table.currentRow()
+        if row < 0:
+            return ""
+        item = self._table.item(row, 0)
+        return str(item.data(Qt.ItemDataRole.UserRole) or "") if item else ""
+
+    def _row_record(self, code: str):
+        client_dir = self._client_dir()
+        if not client_dir or not code:
+            return None
+        period = self._period_combo.currentData()
+        fy = self._fy_combo.currentText()
+        if period == "full":
+            records = records_for(client_dir, fy=fy, report_code=code)
+            return records[-1] if records else None
+        return find_record(client_dir, code, period, fy)
+
+    def _view_selected(self) -> None:
+        code = self._selected_code()
+        record = self._row_record(code)
+        if record is None:
+            QMessageBox.information(
+                self, "Nothing to View",
+                "Download this report first, then open it here.")
+            return
+        self._preview(record)
+
+    def _on_row_double_clicked(self, row: int, _column: int) -> None:
+        item = self._table.item(row, 0)
+        if item:
+            self._download_codes([str(item.data(Qt.ItemDataRole.UserRole) or "")])
+
     def _download_selected(self) -> None:
         codes = self._selected_codes()
         if not codes:
             QMessageBox.information(
                 self, "Select Reports",
-                "Tick at least one report, or use the Download button on a row.")
+                "Tick at least one report, or double-click a row to download it.")
             return
         self._download_codes(codes)
 
