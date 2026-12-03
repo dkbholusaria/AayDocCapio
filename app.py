@@ -475,7 +475,7 @@ class AayDocCapioApp(QMainWindow):
         self._tray_stop_act.triggered.connect(self._tray_stop_active)
         self._tray_stop_act.setEnabled(False)
         quit_act = QAction("Quit", self)
-        quit_act.triggered.connect(QApplication.instance().quit)
+        quit_act.triggered.connect(self._quit_from_tray)
         menu.addAction(self._tray_restore_act)
         menu.addAction(self._tray_send_act)
         menu.addAction(self._tray_stop_act)
@@ -485,6 +485,11 @@ class AayDocCapioApp(QMainWindow):
 
         self._tray.activated.connect(self._on_tray_activated)
         # Don't show() the tray icon until we actually send to tray
+
+    def _quit_from_tray(self) -> None:
+        """Tray ▸ Quit: join worker threads, then quit the event loop."""
+        self._shutdown_worker_threads()
+        QApplication.instance().quit()
 
     def _tray_to_system(self, n_clients: int):
         """Auto-hide to tray at batch start (called with client count)."""
@@ -555,8 +560,26 @@ class AayDocCapioApp(QMainWindow):
                       QSystemTrayIcon.ActivationReason.DoubleClick):
             self._tray_restore()
 
+    def _shutdown_worker_threads(self) -> None:
+        """Join worker threads that are parented to widgets we own.
+
+        Called from both window close and the tray's Quit action (which calls
+        ``QApplication.quit`` directly and so never reaches ``closeEvent``).
+        """
+        for attr in ("_gst_returns",):
+            page = getattr(self, attr, None)
+            shutdown = getattr(page, "shutdown", None)
+            if callable(shutdown):
+                try:
+                    shutdown()
+                except Exception as exc:
+                    self.log(f"[Warning] {attr} shutdown: {exc}")
+
     def closeEvent(self, event):
         self.log("[System] AayDocCapio closed.")
+        # Join any worker thread that parents a widget, so Qt never destroys a
+        # live QThread (which aborts the process without a traceback).
+        self._shutdown_worker_threads()
         from automation.emailer import log_session_end
         log_session_end()
         if hasattr(self, "_tray"):
@@ -8380,7 +8403,29 @@ if __name__ == "__main__":
 
     try:
         _diag("Step 1: QApplication()")
-        # Suppress harmless font-db OpenType warnings from QFontComboBox scanning
+        # PyQt6 answers an unhandled exception in a slot with a hard abort: the
+        # whole app dies with no traceback in app.log — one typo in any slot
+        # (a NameError in a table refresh did exactly this) takes the process
+        # down. Log the traceback instead and keep running.
+        def _log_unhandled(exc_type, exc_value, exc_tb):
+            import traceback
+            text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+            try:
+                logging.getLogger().error("[Unhandled] %s", text.rstrip())
+            except Exception:
+                pass
+            try:
+                sys.stderr.write(text)
+            except Exception:
+                pass
+        sys.excepthook = _log_unhandled
+
+        def _log_unhandled_thread(args):
+            # threading.ExceptHookArgs has no .exc_traceback; build the traceback
+            # from the exception value's own __traceback__.
+            tb = getattr(args.exc_value, "__traceback__", None)
+            _log_unhandled(args.exc_type, args.exc_value, tb)
+        threading.excepthook = _log_unhandled_thread        # Suppress harmless font-db OpenType warnings from QFontComboBox scanning
         from PyQt6.QtCore import qInstallMessageHandler
         def _qt_msg_filter(msg_type, context, msg):
             if "OpenType support missing" in msg or "qt.text.font.db" in msg:
