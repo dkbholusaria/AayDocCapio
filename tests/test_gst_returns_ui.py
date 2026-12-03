@@ -168,3 +168,38 @@ def test_ledger_rows_are_listed_for_the_selected_month(qapp, tmp_path):
         assert page._row_record("CASH") is not None
     finally:
         page.deleteLater()
+
+
+def test_full_year_fetches_each_ledger_once_over_the_whole_fy():
+    """A full-year run must not re-request the same ledger for every month.
+
+    Regression: the loop fetched every ledger once per month, each time from
+    the FY start, so one ledger code issued twelve overlapping portal calls
+    (four of them byte-identical once the future months clamped to today).
+    """
+    from datetime import date
+    from core.gst_returns.model import iter_periods
+    from ui.gst_returns import download_plan
+
+    fy = "2026-27"
+    period_keys = [item.key for item in iter_periods([fy], kind="month")]
+    plan = download_plan(["CASH", "GSTR2B"], period_keys, full_year=True, fy=fy)
+
+    cash = [task for task in plan if task["code"] == "CASH"]
+    assert len(cash) == 1, f"expected one CASH request, got {len(cash)}"
+    assert cash[0]["start"] == date(2026, 4, 1)
+    assert cash[0]["label"] == f"FY {fy}"
+
+    # Returns still run month by month.
+    returns = [task for task in plan if task["code"] == "GSTR2B"]
+    assert len(returns) == len(period_keys)
+
+
+def test_a_single_month_fetches_each_ledger_once():
+    from datetime import date
+    from ui.gst_returns import download_plan
+
+    plan = download_plan(["CASH"], ["102026"], full_year=False, fy="2026-27")
+    assert len(plan) == 1
+    assert plan[0]["start"] == date(2026, 10, 1)
+    assert plan[0]["until"] == date(2026, 10, 31)

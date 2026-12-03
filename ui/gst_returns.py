@@ -70,6 +70,52 @@ def _fy_start(fy: str) -> date:
         return date.today()
 
 
+def download_plan(codes: list[str], period_keys: list[str], *,
+                  full_year: bool = False, fy: str = "") -> list[dict]:
+    """Ordered list of portal requests for the selected reports.
+
+    A ledger is a date-range statement: in full-year mode one request covers the
+    whole FY, so it appears once; otherwise it runs once per month. Returns are
+    always fetched month by month. Keeping this plan pure is what makes the
+    "one ledger request, not twelve" rule testable without a portal.
+    """
+    plan: list[dict] = []
+    period_keys = [key for key in period_keys if key]
+    if not period_keys:
+        return plan
+    # Imported here, not at module scope: `automation.gst.returns` imports
+    # Playwright, which should not load when the UI is merely built.
+    from automation.gst.returns import period_kind
+
+    def _entry(code: str, start: date, until: date, label: str,
+               period=None) -> dict:
+        return {"code": code, "definition": get_report(code), "start": start,
+                "until": until, "label": label, "period": period}
+
+    fy_start = _fy_start(fy) if (full_year and fy) else None
+    if fy_start is not None:
+        fy_end = _period_end(period_keys[-1])
+        for code in codes:
+            if get_report(code).is_ledger:
+                plan.append(_entry(code, fy_start, fy_end, f"FY {fy}"))
+        for key in period_keys:
+            period = Period.parse(key, kind=period_kind(key))
+            month_start = date(int(key[2:]), int(key[:2]), 1)
+            for code in codes:
+                if not get_report(code).is_ledger:
+                    plan.append(_entry(code, month_start, _period_end(key),
+                                       period.label, period))
+        return plan
+
+    for key in period_keys:
+        period = Period.parse(key, kind=period_kind(key))
+        month_start = date(int(key[2:]), int(key[:2]), 1)
+        for code in codes:
+            plan.append(_entry(code, month_start, _period_end(key),
+                               period.label, period))
+    return plan
+
+
 def _period_end(period_key: str) -> date:
     """Last day of a month period, clamped to today (ledger ranges end today)."""
     year, month = int(period_key[2:]), int(period_key[:2])
@@ -173,60 +219,49 @@ class _DownloadWorker(QThread):
                     self.failed.emit("Could not open the Returns dashboard.")
                     return results
 
-                total = max(1, len(self._codes) * len(self._period_keys))
-                done = 0
+                plan = download_plan(self._codes, self._period_keys,
+                                     full_year=self._full_year, fy=self._fy)
+                total = max(1, len(plan))
                 meta_cache: dict = {}
-                ledger_start = (_fy_start(self._fy) if self._full_year and self._fy
-                                else None)
-                for period_key in self._period_keys:
+                for index, task in enumerate(plan, start=1):
                     _checkpoint(lambda: self._stop)
-                    until = _period_end(period_key)
-                    start = ledger_start or date(int(period_key[2:]),
-                                                 int(period_key[:2]), 1)
-                    period = Period.parse(period_key, kind=period_kind(period_key))
-                    for code in self._codes:
-                        _checkpoint(lambda: self._stop)
-                        done += 1
-                        definition = get_report(code)
-                        if definition.is_ledger and ledger_start is not None:
-                            done_label = f"FY {self._fy}"
-                        else:
-                            done_label = period.label
-                        self.progress.emit(
-                            f"Fetching {definition.display} for {done_label} "
-                            f"({done}/{total})…")
-                        if definition.is_ledger:
-                            outcomes = await download_ledger(
-                                session, self._client_dir, self._client, code,
-                                start, until)
-                            ok = sum(1 for item in outcomes
-                                     if item.get("status") == "ok")
-                            results.append({
-                                "report": definition.display,
-                                "period": done_label,
-                                "status": "ok" if ok else (outcomes[0].get("status")
-                                                           if outcomes else "failed"),
-                                "message": "" if ok else (
-                                    outcomes[0].get("message", "") if outcomes else ""),
-                                "files": ok,
-                            })
-                            if not ok:
-                                # The page usually needs a moment before the next
-                                # portal call; give it one after a miss.
-                                await asyncio.sleep(3)
-                            continue
-                        record = await download_return(
-                            session, self._client_dir, self._client, code, period,
-                            client_name=str(self._client.get("name") or ""),
-                            meta_cache=meta_cache)
-                        _checkpoint(lambda: self._stop)
+                    definition = task["definition"]
+                    self.progress.emit(
+                        f"Fetching {definition.display} for {task['label']} "
+                        f"({index}/{total})…")
+                    if definition.is_ledger:
+                        outcomes = await download_ledger(
+                            session, self._client_dir, self._client, task["code"],
+                            task["start"], task["until"])
+                        ok = sum(1 for item in outcomes
+                                 if item.get("status") == "ok")
                         results.append({
                             "report": definition.display,
-                            "period": done_label,
-                            "status": record.status,
-                            "message": record.error_message,
-                            "files": len(record.files),
+                            "period": task["label"],
+                            "status": "ok" if ok else (outcomes[0].get("status")
+                                                       if outcomes else "failed"),
+                            "message": "" if ok else (
+                                outcomes[0].get("message", "") if outcomes else ""),
+                            "files": ok,
                         })
+                        if not ok:
+                            # The page usually needs a moment before the next
+                            # portal call; give it one after a miss.
+                            await asyncio.sleep(3)
+                        continue
+                    record = await download_return(
+                        session, self._client_dir, self._client, task["code"],
+                        task["period"],
+                        client_name=str(self._client.get("name") or ""),
+                        meta_cache=meta_cache)
+                    _checkpoint(lambda: self._stop)
+                    results.append({
+                        "report": definition.display,
+                        "period": task["label"],
+                        "status": record.status,
+                        "message": record.error_message,
+                        "files": len(record.files),
+                    })
                 return results
             finally:
                 await context.close()
