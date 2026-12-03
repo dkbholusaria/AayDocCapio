@@ -69,6 +69,12 @@ def _mask(value: str) -> str:
     return value[:3] + "***" if len(value) >= 3 else "***"
 
 
+def _is_html(body: bytes) -> bool:
+    """True for a WAF/portal HTML page returned instead of the file."""
+    head = body[:200].lstrip().lower()
+    return head.startswith(b"<") or b"<html" in head
+
+
 @dataclass
 class GstSession:
     """One logged-in portal tab plus the hosts it can reach."""
@@ -107,20 +113,30 @@ class GstSession:
         return result or {"status": 0, "body": None}
 
     async def download(self, url: str, target: str) -> bool:
-        """Download a portal file through the browser context's session."""
-        try:
-            response = await self.page.context.request.get(url, timeout=120000,
-                                                           fail_on_status_code=False)
-            body = await response.body()
-            if response.status != 200 or not body:
-                return False
-            os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
-            with open(target, "wb") as handle:
-                handle.write(body)
-            return True
-        except Exception as exc:
-            self.log(f"[GST] Download failed: {str(exc)[:100]}")
-            return False
+        """Download a portal file through the browser context's session.
+
+        The portal answers WAF blocks with HTML and status 200, so the bytes
+        are checked before anything is written. A failed download is retried
+        once with a fresh request.
+        """
+        for attempt in range(2):
+            try:
+                response = await self.page.context.request.get(
+                    url, timeout=120000, fail_on_status_code=False,
+                    headers={"Referer": DASHBOARD_URL,
+                             "Accept": "application/zip, application/json, */*"})
+                body = await response.body()
+                if response.status == 200 and body and not _is_html(body):
+                    os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+                    with open(target, "wb") as handle:
+                        handle.write(body)
+                    return True
+            except Exception as exc:
+                self.log(f"[GST] Download failed: {str(exc)[:100]}")
+            if attempt == 0:
+                await asyncio.sleep(2)
+        self.log("[GST] Download did not return a usable file")
+        return False
 
     async def open_welcome(self) -> None:
         for _ in range(2):
@@ -269,27 +285,72 @@ def _no_data(payload) -> bool:
     return isinstance(data, dict) and data.get("status") == 0 and not data.get("url")
 
 
+def _body_of(payload):
+    """Unwrap a session result (``{"status", "body"}``) or a raw API body."""
+    if isinstance(payload, dict) and "body" in payload and "status" in payload:
+        return payload.get("body")
+    return payload
+
+
+def _is_transport_error(result) -> bool:
+    """True when the call never reached the portal's API (WAF or network)."""
+    if not isinstance(result, dict):
+        return True
+    return result.get("status") != 200 or not isinstance(result.get("body"), dict)
+
+
 def _generation_state(payload) -> tuple[str, list[str], str]:
-    """Classify an offline-generate response into (state, urls, message)."""
+    """Classify an offline-generate response into (state, urls, message).
+
+    Accepts either the session wrapper or the portal body. A usable URL always
+    wins: the portal sometimes keeps ``status`` at 1 while the file is ready.
+    """
+    payload = _body_of(payload)
     if not isinstance(payload, dict):
         return "failed", [], "no response"
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    urls = [str(url) for url in (data.get("url") or []) if url]
+    message = str(data.get("msg") or "")
+    if urls:
+        return "ready", urls, message
     if payload.get("status") not in (1, "1", True):
         error = payload.get("error") if isinstance(payload.get("error"), dict) else {}
         return "failed", [], str(error.get("message") or payload.get("message") or "")
-    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
-    status = data.get("status")
-    urls = [str(url) for url in (data.get("url") or []) if url]
-    message = str(data.get("msg") or "")
-    if status == 1:
-        return "pending", urls, message or "Portal is preparing the file"
-    if urls:
-        return "ready", urls, message
-    return "pending", urls, message or "Portal is preparing the file"
+    if _no_data(payload):
+        return "no_data", [], message or "No data for this period"
+    if data.get("status") == 1:
+        return "pending", [], message or "Portal is preparing the file"
+    return "pending", [], message or "Portal is preparing the file"
 
 
 # --------------------------------------------------------------------------
 # Returns
 # --------------------------------------------------------------------------
+
+async def portal_json(session, url: str, *, attempts: int = 4,
+                      recover=None) -> tuple[dict | None, str]:
+    """GET a portal API URL, retrying transport/WAF failures.
+
+    Returns ``(body, error)``. Nothing here triggers file generation: a
+    transport failure is reported, never treated as a portal answer.
+    """
+    delay = 2
+    last = ""
+    for attempt in range(attempts):
+        result = await session.get_json(url)
+        if not _is_transport_error(result):
+            return result.get("body"), ""
+        last = str(result.get("text") or result.get("status") or "no response")
+        if attempt == 1 and recover is not None:
+            try:
+                await recover()
+            except Exception:
+                pass
+        if attempt < attempts - 1:
+            await asyncio.sleep(delay)
+            delay *= 2
+    return None, f"Portal not reachable ({last[:80]})"
+
 
 async def _fetch_offline_report(session: GstSession, definition, period: Period,
                                 target_dir: str, client_dir: str,
@@ -297,18 +358,43 @@ async def _fetch_offline_report(session: GstSession, definition, period: Period,
                                 check_only: bool) -> ReturnRecord:
     base = (f"https://{definition.host}{definition.path}"
             f"?rtn_typ={definition.code}&rtn_prd={period.key}")
-    check = await session.get_json(f"{base}&flag=0")
-    state, urls, message = _generation_state(check)
-    if state == "failed" and _no_data(check):
-        state, message = "no_data", "No data for this period"
+
+    body, error = await portal_json(session, f"{base}&flag=0",
+                                    recover=session.open_returns)
+    if body is None:
+        record.status = STATUS_FAILED
+        record.error_message = error
+        return record
+    state, urls, message = _generation_state(body)
+
     if state != "ready" and not check_only and state != "no_data":
-        request = await session.get_json(f"{base}&flag=1")
-        state, urls, message = _generation_state(request)
-        if state == "pending":
-            record.status = STATUS_PENDING
-            record.error_message = message
-            session.log(f"[GST] {definition.display} {period.key}: {message}")
+        requested, error = await portal_json(
+            session, f"{base}&flag=1", attempts=2, recover=session.open_returns)
+        if requested is None:
+            record.status = STATUS_FAILED
+            record.error_message = error
             return record
+        state, urls, message = _generation_state(requested)
+
+        # The portal builds the file in the background; poll the read-only
+        # check, never the generate call, so we do not burn its allowance.
+        attempt = 0
+        while state == "pending" and attempt < GENERATE_POLL_ATTEMPTS:
+            attempt += 1
+            session.log(f"[GST] {definition.display} {period.key}: "
+                        f"{message} (check {attempt}/{GENERATE_POLL_ATTEMPTS})")
+            await asyncio.sleep(GENERATE_POLL_SECONDS)
+            polled, error = await portal_json(
+                session, f"{base}&flag=0", attempts=2, recover=session.open_returns)
+            if polled is None:
+                break
+            state, urls, message = _generation_state(polled)
+
+    if state == "pending":
+        record.status = STATUS_PENDING
+        record.error_message = message
+        session.log(f"[GST] {definition.display} {period.key}: still generating")
+        return record
     if state == "no_data":
         record.status = STATUS_NOT_APPLICABLE
         record.error_message = message
@@ -324,7 +410,12 @@ async def _fetch_offline_report(session: GstSession, definition, period: Period,
         zip_target = os.path.join(target_dir, f"{part}.zip")
         if not await session.download(url, zip_target):
             continue
-        extracted = _extract(zip_target, target_dir)
+        try:
+            extracted = _extract(zip_target, target_dir)
+        except Exception as exc:
+            session.log(f"[GST] Generated file not readable: {str(exc)[:80]}")
+            os.path.exists(zip_target) and os.unlink(zip_target)
+            continue
         json_members = [path for path in extracted if path.lower().endswith(".json")]
         for member_index, member in enumerate(json_members, start=1):
             suffix = "" if len(json_members) == 1 else str(member_index)
@@ -371,22 +462,26 @@ def _extract(zip_path: str, target_dir: str) -> list[str]:
 
 async def _fetch_gstr3b(session: GstSession, period: Period, target_dir: str,
                         client_dir: str, record: ReturnRecord) -> ReturnRecord:
-    summary = await session.get_json(
-        f"https://{RETURN_HOST}/returns/auth/api/gstr3b/summary?rtn_prd={period.key}")
-    if summary.get("status") != 200 or not isinstance(summary.get("body"), dict):
+    body, error = await portal_json(
+        session,
+        f"https://{RETURN_HOST}/returns/auth/api/gstr3b/summary?rtn_prd={period.key}",
+        attempts=3, recover=session.open_returns)
+    if body is None:
         record.status = STATUS_FAILED
-        record.error_message = "3B summary not available"
+        record.error_message = error or "3B summary not available"
         return record
-    if _no_data(summary.get("body")):
+    if _no_data(body):
         record.status = STATUS_NOT_APPLICABLE
+        record.error_message = "GSTR-3B has no data for this period"
         return record
-    payable = await session.get_json(
-        f"https://{RETURN_HOST}/returns/auth/api/gstr3b/taxpayble?rtn_prd={period.key}")
-    combined = dict(summary["body"])
+    payable_body, _ = await portal_json(
+        session,
+        f"https://{RETURN_HOST}/returns/auth/api/gstr3b/taxpayble?rtn_prd={period.key}",
+        attempts=2, recover=session.open_returns)
+    combined = dict(body)
     data = dict(combined.get("data") or {})
-    body = payable.get("body")
-    if isinstance(body, dict) and isinstance(body.get("data"), dict):
-        data["taxpayble"] = body["data"]
+    if isinstance(payable_body, dict) and isinstance(payable_body.get("data"), dict):
+        data["taxpayble"] = payable_body["data"]
     combined["data"] = data
 
     path = dedupe_path(target_dir,
@@ -405,11 +500,11 @@ async def _fetch_gstr2b(session: GstSession, period: Period, target_dir: str,
         record.error_message = "GSTR-2B page not reachable"
         return record
     base = f"https://{GSTR2B_HOST}/gstr2b/auth/api/gstr2b/getjson?rtnprd={period.key}"
-    first = await session.get_json(base)
-    body = first.get("body")
-    if first.get("status") != 200 or not isinstance(body, dict):
+    body, error = await portal_json(session, base, attempts=3,
+                                    recover=session.open_gstr2b)
+    if body is None:
         record.status = STATUS_FAILED
-        record.error_message = "GSTR-2B not available"
+        record.error_message = error or "GSTR-2B not available"
         return record
     if str(body.get("status_cd")) == "0" or _no_data(body):
         record.status = STATUS_NOT_APPLICABLE
@@ -419,9 +514,10 @@ async def _fetch_gstr2b(session: GstSession, period: Period, target_dir: str,
     file_count = int(data.get("fc") or 0)
     parts = [("main", body)]
     for index in range(1, file_count + 1):
-        extra = await session.get_json(f"{base}&fn={index}")
-        if isinstance(extra.get("body"), dict):
-            parts.append((f"f{index}", extra["body"]))
+        extra_body, _ = await portal_json(session, f"{base}&fn={index}",
+                                          attempts=2, recover=session.open_gstr2b)
+        if isinstance(extra_body, dict):
+            parts.append((f"f{index}", extra_body))
     for part, payload in parts:
         filename = (f"{record.report_code}_{safe_segment(record.gstin)}_"
                     f"{period.key}" + ("" if part == "main" else f"_{part}") + ".json")
@@ -482,7 +578,8 @@ def build_workbook(client_dir: str, record: ReturnRecord, *,
 
 async def download_return(session: GstSession, client_dir: str, client: dict,
                           report_code: str, period: Period, *,
-                          client_name: str = "", force: bool = False) -> ReturnRecord:
+                          client_name: str = "", force: bool = False,
+                          meta_cache: dict | None = None) -> ReturnRecord:
     """Fetch one report for one period and store it with its workbook."""
     definition = get_report(report_code.upper())
     gstin = str(client.get("gstin") or client.get("gst_username") or "")
@@ -500,8 +597,11 @@ async def download_return(session: GstSession, client_dir: str, client: dict,
                               endpoint_path=definition.path,
                               params={"rtn_prd": period.key}),
     )
-    record.arn, record.filed_on, record.due_on, record.portal_status = \
-        await _return_meta(session, definition, period)
+    if definition.requires_filing:
+        record.arn, record.filed_on, record.due_on, record.portal_status = \
+            await _return_meta(session, definition, period, cache=meta_cache)
+    else:
+        record.portal_status = "READY"
 
     existing = get_return(client_dir, period.fy_key, definition.code, gstin,
                           period.key)
@@ -530,26 +630,47 @@ async def download_return(session: GstSession, client_dir: str, client: dict,
     return record
 
 
-async def _return_meta(session: GstSession, definition, period: Period):
-    """Filing status, ARN and dates from ``rolestatus`` when it answers."""
-    payload = await session.get_json(
-        f"https://{RETURN_HOST}/returns/auth/api/rolestatus?rtn_prd={period.key}")
-    body = payload.get("body")
-    status = filing_status(body, definition.code)
-    arn = filed = due = ""
-    try:
-        users = body.get("data", {}).get("user", [])
-        for user in users:
+async def _return_meta(session: GstSession, definition, period: Period,
+                       cache: dict | None = None):
+    """Filing status, ARN and dates from ``rolestatus`` when it answers.
+
+    One call serves every report of a period (``cache`` keyed by period). A
+    failure here is never fatal: an empty status simply means the generation
+    check decides.
+    """
+    key = period.key
+    if cache is not None and key in cache:
+        arn, filed, due, statuses = cache[key]
+        return arn.get(definition.code, ""), filed.get(definition.code, ""), \
+            due.get(definition.code, ""), statuses.get(definition.code, "")
+
+    body, _error = await portal_json(
+        session,
+        f"https://{RETURN_HOST}/returns/auth/api/rolestatus?rtn_prd={period.key}",
+        attempts=2, recover=session.open_returns)
+    statuses: dict[str, str] = {}
+    arn: dict[str, str] = {}
+    filed: dict[str, str] = {}
+    due: dict[str, str] = {}
+    if isinstance(body, dict):
+        try:
+            users = body.get("data", {}).get("user", [])
+        except AttributeError:
+            users = []
+        for user in users if isinstance(users, list) else []:
             for item in (user or {}).get("returns", []) or []:
-                if str(item.get("return_ty", "")).upper() != definition.code:
+                code = str(item.get("return_ty", "")).upper()
+                if not code:
                     continue
-                arn = str(item.get("arn") or "")
-                filed = str(item.get("dof") or "")
-                due = str(item.get("duedt") or "")
-    except AttributeError:
-        pass
-    # Statements are read-only: an unfiled status simply means nothing to gate.
-    return arn, filed, due, status
+                statuses[code] = str(item.get("status", "") or "")
+                arn[code] = str(item.get("arn") or "")
+                filed[code] = str(item.get("dof") or "")
+                due[code] = str(item.get("due_dt") or item.get("duedt") or "")
+    if cache is not None:
+        cache[key] = (arn, filed, due, statuses)
+    # Statements are read-only: an unfiled status means nothing to gate on.
+    return arn.get(definition.code, ""), filed.get(definition.code, ""), \
+        due.get(definition.code, ""), statuses.get(definition.code, "")
 
 
 def entry_status(portal_status: str, requires_filing: bool) -> str:
