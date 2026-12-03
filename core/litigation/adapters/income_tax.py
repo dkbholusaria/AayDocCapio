@@ -207,13 +207,22 @@ class IncomeTaxAdapter:
             issued_text, due_text, issued_date, due_date = _case_issued_due(case)
             limitation_text, limitation_date, has_limitation = \
                 _case_limitation(case)
+            # F-55: an "Of Other PAN/TAN" case belongs to the client whose
+            # folder holds it (the representative), while the proceeding is
+            # for the represented taxpayer. The hub groups by client, so the
+            # client is the owner; the title names the represented taxpayer.
+            owner_name = getattr(case, "owner", "") or case.name
+            represented = bool(getattr(case, "represented", False))
+            title = case.proc_name or case.id
+            if represented:
+                title = f"{title} · {case.name}"
             out.append(UnifiedCase(
                 uid=uid,
                 module=MODULE_IT,
                 native_id=case.id,
                 client_pan=case.pan,
-                client_name=case.name,
-                title=case.proc_name or case.id,
+                client_name=owner_name,
+                title=title,
                 assessment_year=", ".join(case.ays) if case.ays else "",
                 status=_case_status(case),
                 urgency=_case_urgency(case),

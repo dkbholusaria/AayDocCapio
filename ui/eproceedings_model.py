@@ -86,6 +86,11 @@ class Assessee:
     email: str = ""
     phone: str = ""
     ward: str = ""
+    # F-55: the client whose e-Proceedings folder the case actually lives in.
+    # For the logged-in client's own papers it is that client; for an
+    # "Of Other PAN/TAN" proceeding it is the representative (the login that
+    # can see it), while ``name``/``pan`` stay the represented client.
+    umbrella: str = ""
 
 
 @dataclass
@@ -203,6 +208,12 @@ class Case:
     inferred_links: bool = False
     hearings: list = field(default_factory=list)
     vc_requestable: bool = False
+    # F-55: client whose e-Proceedings folder holds this case (see
+    # Assessee.umbrella). Empty for older callers — falls back to ``name``.
+    owner: str = ""
+    # True when this is an "Of Other PAN/TAN" proceeding: it belongs to the
+    # represented client, but lives in the owner's folder.
+    represented: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -604,23 +615,25 @@ def _load_meta(proc_dir: str) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _other_pan_triples(eproc_root: str, year_name: str) -> list[tuple[str, str, str]]:
-    """One triple per represented client under ``e-Proceedings/of-other-pan``.
+def _other_pan_roots(eproc_root: str) -> dict[str, tuple[str, str]]:
+    """Represented clients stored under ``<eproc_root>/of-other-pan``.
 
-    The downloader stores each "Of Other PAN/TAN" client's proceedings in
-    ``<eproc_root>/of-other-pan/<PAN>-<ID>/``. Those are separate clients
-    with their own folders, so they become their own case roots."""
+    Returns ``{root_dir: (representative, represented_id)}``: the downloader
+    saves each "Of Other PAN/TAN" client's proceedings in
+    ``<eproc_root>/of-other-pan/<PAN>-<client>/``, so the folder belongs to
+    the login that represents them, not to the represented client."""
     other_root = os.path.join(eproc_root, _OTHER_PAN_FOLDER)
     try:
         entries = sorted(os.listdir(other_root))
     except OSError:
-        return []
-    triples: list[tuple[str, str, str]] = []
+        return {}
+    roots: dict[str, tuple[str, str]] = {}
     for name in entries:
         path = os.path.join(other_root, name)
         if os.path.isdir(path) and "-" in name and not name.startswith("."):
-            triples.append((name, year_name, path))
-    return triples
+            ident, _, _label = name.partition("-")
+            roots[path] = (os.path.basename(eproc_root), ident.upper())
+    return roots
 
 
 def _iter_eproc_roots(root: str) -> list[tuple[str, str, str]]:
@@ -642,10 +655,8 @@ def _iter_eproc_roots(root: str) -> list[tuple[str, str, str]]:
     if base.lower() == "e-proceedings":
         year_dir = os.path.dirname(root)
         client_dir = os.path.dirname(year_dir)
-        triples = [(os.path.basename(client_dir), os.path.basename(year_dir),
-                    root)]
-        triples.extend(_other_pan_triples(root, os.path.basename(year_dir)))
-        return triples
+        return [(os.path.basename(client_dir), os.path.basename(year_dir),
+                 root)]
 
     triples: list[tuple[str, str, str]] = []
 
@@ -663,10 +674,6 @@ def _iter_eproc_roots(root: str) -> list[tuple[str, str, str]]:
             eproc_root = os.path.join(year_dir, "e-Proceedings")
             if os.path.isdir(eproc_root):
                 triples.append((client_name, year_name, eproc_root))
-                # "Of Other PAN/TAN" role: one subfolder per represented
-                # client. Surface each as its own client so those notices are
-                # tracked under the right PAN, never mixed into this client.
-                triples.extend(_other_pan_triples(eproc_root, year_name))
 
     try:
         entries = sorted(os.listdir(root))
@@ -1134,7 +1141,10 @@ def build_cases(root: str, assessees: list[dict],
             return None
         return overrides.get(uid)
 
-    for client_entry, year_name, eproc_root in _iter_eproc_roots(root):
+    # A clients-root scan yields every client's cases together, so the whole
+    # build (client identity, orders, closing) must happen per root.
+    for triple in _iter_eproc_roots(root):
+        client_entry, year_name, eproc_root = triple
         if "-" in client_entry:
             pan, folder_name = client_entry.split("-", 1)
         else:
@@ -1152,123 +1162,153 @@ def build_cases(root: str, assessees: list[dict],
             ward=(match.get("group") or "").strip(),
         )
 
+        # F-55: the client's own e-Proceedings folder ALSO holds the
+        # "Of Other PAN/TAN" runs ('of-other-pan/<PAN>-<client>/'). Those are
+        # scanned here, inside this client's loop, so they carry the owner
+        # (this login) and are grouped under it in the workspace. Each root
+        # is (folder, (owner name, represented PAN/TAN or '')).
+        scan_roots = [(eproc_root, ("", ""))]
         try:
-            proc_names = sorted(os.listdir(eproc_root))
+            scan_roots.extend(
+                (path, (assessee_name, pan))
+                for path in _other_pan_roots(eproc_root))
         except OSError:
-            continue
+            pass
 
-        for entry in proc_names:
-            if entry == _OTHER_PAN_FOLDER:
-                continue  # its per-client subfolders are separate roots
-            proc_dir = os.path.join(eproc_root, entry)
-            if not os.path.isdir(proc_dir):
-                continue
-            proc_num = _folder_number(entry)
-            if proc_num == 0:
-                proc_num = 10 ** 6
-            folder_proc_name = _pretty_proc_name(entry)
+        for scan_root, (owner, represented) in scan_roots:
+            proc_names = sorted(os.listdir(scan_root)) \
+                if os.path.isdir(scan_root) else []
+            for entry in proc_names:
+                if entry == _OTHER_PAN_FOLDER:
+                    continue  # its per-client folders are scanned separately
+                proc_dir = os.path.join(scan_root, entry)
+                if not os.path.isdir(proc_dir):
+                    continue
+                proc_num = _folder_number(entry)
+                if proc_num == 0:
+                    proc_num = 10 ** 6
+                folder_proc_name = _pretty_proc_name(entry)
 
-            meta = _load_meta(proc_dir)
-            meta_proc = meta.get("proceeding") or {}
-            proc_name = (meta_proc.get("name") or "").strip() or folder_proc_name
-            proc_ay = (meta_proc.get("ay") or "").strip()
+                meta = _load_meta(proc_dir)
+                meta_proc = meta.get("proceeding") or {}
+                proc_name = (meta_proc.get("name") or "").strip() or folder_proc_name
+                proc_ay = (meta_proc.get("ay") or "").strip()
 
-            # "Of Other PAN/TAN" proceedings record the CLIENT they belong
-            # to in the meta's ``client`` block. Use that identity for the
-            # case so the notice is filed under the right PAN / name (and
-            # picked up from the vault when that client is in it too), never
-            # under the login that happens to be able to see it.
-            client_meta = meta.get("client") or {}
-            case_pan = (client_meta.get("pan") or pan).strip().upper() or pan
-            case_match = by_pan.get(case_pan) or {}
-            case_name = (case_match.get("name") or client_meta.get("name")
-                         or assessee_name).strip()
-            if case_pan != pan:
-                case_assessee = Assessee(
-                    name=case_name or case_pan,
+                # "Of Other PAN/TAN" proceedings record the CLIENT they belong
+                # to in the meta's ``client`` block. Use that identity for the
+                # case so the notice is filed under the right PAN / name (and
+                # picked up from the vault when that client is in it too), never
+                # under the login that happens to be able to see it.
+                client_meta = meta.get("client") or {}
+                case_pan = ((client_meta.get("pan") or represented or pan)
+                            .strip().upper() or pan)
+                case_match = by_pan.get(case_pan) or {}
+                case_name = (case_match.get("name") or client_meta.get("name")
+                             or assessee_name).strip()
+                if case_pan != pan:
+                    case_assessee = Assessee(
+                        name=case_name or case_pan,
+                        pan=case_pan,
+                        email=(case_match.get("email") or "").strip(),
+                        phone=(case_match.get("phone")
+                               or case_match.get("mobile") or "").strip(),
+                        ward=(case_match.get("group") or "").strip(),
+                    )
+                else:
+                    case_assessee = assessee
+
+                if case_pan != pan:
+                    # Represented client: the case lives inside THIS client's
+                    # folder, so it is grouped and identified under the owner.
+                    # New id ``<owner>:<represented PAN>:NN:<year>``; the old
+                    # ``<represented PAN>:...`` id is still read for manual
+                    # close state so nothing is lost on upgrade.
+                    case_id = f"{pan}:{case_pan}:{proc_num:02d}:{year_name}"
+                    override = (state.get(case_id)
+                                or state.get(f"{case_pan}:{proc_num:02d}:{year_name}"))
+                else:
+                    case_id = f"{case_pan}:{proc_num:02d}:{year_name}"
+                    override = state.get(case_id)
+
+                if meta:
+                    docs = _build_meta_docs(case_id, proc_name, meta)
+                else:
+                    docs = _build_legacy_docs(case_id, proc_name, proc_dir)
+
+                # F-55: label the owning login on the case for the UI.
+                case_assessee.umbrella = assessee_name
+                case = Case(
+                    id=case_id,
                     pan=case_pan,
-                    email=(case_match.get("email") or "").strip(),
-                    phone=(case_match.get("phone")
-                           or case_match.get("mobile") or "").strip(),
-                    ward=(case_match.get("group") or "").strip(),
+                    name=case_name or assessee_name,
+                    ays=_case_ays(year_name, proc_ay),
+                    case_open=True,
+                    remanded=False,
+                    assessee=case_assessee,
+                    owner=assessee_name,
+                    represented=(case_pan != pan),
+                    docs=docs,
+                    appeals=[],
+                    proc_name=proc_name,
+                    year_label=_year_label(year_name),
+                    proc_dir=proc_dir,
+                    downloaded_at=(meta.get("downloaded_at") or "").strip(),
                 )
-            else:
-                case_assessee = assessee
+                case.hearings = _build_hearings(meta)
+                case.vc_requestable = bool(meta.get("vc_requestable"))
 
-            case_id = f"{case_pan}:{proc_num:02d}:{year_name}"
-            override = state.get(case_id)
+                _link_docs(case)
+                _build_appeals(case)
 
-            if meta:
-                docs = _build_meta_docs(case_id, proc_name, meta)
-            else:
-                docs = _build_legacy_docs(case_id, proc_name, proc_dir)
+                # F-26: stamp each doc with its override uid and apply any manual
+                # reply/ignore set from the Litigation hub.
+                for doc in case.docs:
+                    doc.inferred = dict(doc.inferred or {})
+                    doc.inferred.setdefault("override_uid", f"it:{doc.id}")
+                    ov = _override_for(doc)
+                    if ov:
+                        if ov.get("replied"):
+                            doc.responded = True
+                        if ov.get("ignored"):
+                            doc.inferred["ignored"] = True
 
-            case = Case(
-                id=case_id,
-                pan=case_pan,
-                name=case_name or assessee_name,
-                ays=_case_ays(year_name, proc_ay),
-                case_open=True,
-                remanded=False,
-                assessee=case_assessee,
-                docs=docs,
-                appeals=[],
-                proc_name=proc_name,
-                year_label=_year_label(year_name),
-                proc_dir=proc_dir,
-                downloaded_at=(meta.get("downloaded_at") or "").strip(),
-            )
-            case.hearings = _build_hearings(meta)
-            case.vc_requestable = bool(meta.get("vc_requestable"))
+                # Derive statuses once with the case treated as open so an
+                # unreplied notice is visible while deciding the final open flag.
+                case.case_open = True
+                for doc in case.docs:
+                    doc.status = derive_status(doc, case, today=current)
 
-            _link_docs(case)
-            _build_appeals(case)
+                has_order = any(doc.kind in _ORDER_KINDS for doc in case.docs)
+                pending_appeal = any(
+                    appeal.status in ("Pending", "Window open")
+                    for appeal in case.appeals)
+                open_notices = any(
+                    doc.kind in ("notice", "penalty")
+                    and doc.status in ("Open", "Overdue")
+                    for doc in case.docs)
+                portal_closed = not _case_open_from_meta(meta)
+                # An order (including an appeal-order or remand) is kept open for
+                # the appeal decision, even when the portal says the case is
+                # closed and no appeal has been recorded.  The case therefore only
+                # closes on a manual close or when no order exists.
+                case_open = ((not portal_closed) or has_order
+                             or pending_appeal or open_notices)
+                # A manual case_state entry is the final word.
+                if isinstance(override, dict) and "closed" in override:
+                    case_open = not bool(override.get("closed"))
+                case.case_open = case_open
 
-            # F-26: stamp each doc with its override uid and apply any manual
-            # reply/ignore set from the Litigation hub.
-            for doc in case.docs:
-                doc.inferred = dict(doc.inferred or {})
-                doc.inferred.setdefault("override_uid", f"it:{doc.id}")
-                ov = _override_for(doc)
-                if ov:
-                    if ov.get("replied"):
-                        doc.responded = True
-                    if ov.get("ignored"):
-                        doc.inferred["ignored"] = True
+                for doc in case.docs:
+                    doc.status = derive_status(doc, case, today=current)
+                for doc in case.docs:
+                    doc.urg = _compute_urgency(doc, current)
+                case.remanded = any(doc.kind == "remand" for doc in case.docs)
 
-            # Derive statuses once with the case treated as open so an
-            # unreplied notice is visible while deciding the final open flag.
-            case.case_open = True
-            for doc in case.docs:
-                doc.status = derive_status(doc, case, today=current)
-
-            has_order = any(doc.kind in _ORDER_KINDS for doc in case.docs)
-            pending_appeal = any(
-                appeal.status in ("Pending", "Window open")
-                for appeal in case.appeals)
-            open_notices = any(
-                doc.kind in ("notice", "penalty")
-                and doc.status in ("Open", "Overdue")
-                for doc in case.docs)
-            portal_closed = not _case_open_from_meta(meta)
-            # An order (including an appeal-order or remand) is kept open for
-            # the appeal decision, even when the portal says the case is
-            # closed and no appeal has been recorded.  The case therefore only
-            # closes on a manual close or when no order exists.
-            case_open = ((not portal_closed) or has_order
-                         or pending_appeal or open_notices)
-            # A manual case_state entry is the final word.
-            if isinstance(override, dict) and "closed" in override:
-                case_open = not bool(override.get("closed"))
-            case.case_open = case_open
-
-            for doc in case.docs:
-                doc.status = derive_status(doc, case, today=current)
-            for doc in case.docs:
-                doc.urg = _compute_urgency(doc, current)
-            case.remanded = any(doc.kind == "remand" for doc in case.docs)
-
-            cases.append(case)
+                # Each proceeding is its own case, carrying the PAN, owner
+                # and represented flag decided above. A proceeding folder is
+                # never listed under two roots; guard against duplicates.
+                if not any(existing.id == case.id for existing in cases):
+                    cases.append(case)
 
     cases.sort(key=lambda case: (case.name.lower(), case.id))
     return cases

@@ -62,7 +62,7 @@ from automation.errors import _friendly_error
 # The GST tab row (built in _mk_gst_page): Actions, Download Documents,
 # Proceedings. Tests read this constant and the label list out of app.py, so
 # adding or reordering a GST tab cannot silently open the wrong screen.
-_GST_TAB_LABELS = ("Actions", "Download Documents", "Proceedings")
+_GST_TAB_LABELS = ("Actions", "Download Documents", "Proceedings", "Returns")
 _GST_TAB_PROCEEDINGS = 2      # index of "Proceedings" in _GST_TAB_LABELS
 
 sys.path.insert(0, _bundled_dir())
@@ -475,7 +475,7 @@ class AayDocCapioApp(QMainWindow):
         self._tray_stop_act.triggered.connect(self._tray_stop_active)
         self._tray_stop_act.setEnabled(False)
         quit_act = QAction("Quit", self)
-        quit_act.triggered.connect(QApplication.instance().quit)
+        quit_act.triggered.connect(self._quit_from_tray)
         menu.addAction(self._tray_restore_act)
         menu.addAction(self._tray_send_act)
         menu.addAction(self._tray_stop_act)
@@ -485,6 +485,11 @@ class AayDocCapioApp(QMainWindow):
 
         self._tray.activated.connect(self._on_tray_activated)
         # Don't show() the tray icon until we actually send to tray
+
+    def _quit_from_tray(self) -> None:
+        """Tray ▸ Quit: join worker threads, then quit the event loop."""
+        self._shutdown_worker_threads()
+        QApplication.instance().quit()
 
     def _tray_to_system(self, n_clients: int):
         """Auto-hide to tray at batch start (called with client count)."""
@@ -555,8 +560,26 @@ class AayDocCapioApp(QMainWindow):
                       QSystemTrayIcon.ActivationReason.DoubleClick):
             self._tray_restore()
 
+    def _shutdown_worker_threads(self) -> None:
+        """Join worker threads that are parented to widgets we own.
+
+        Called from both window close and the tray's Quit action (which calls
+        ``QApplication.quit`` directly and so never reaches ``closeEvent``).
+        """
+        for attr in ("_gst_returns",):
+            page = getattr(self, attr, None)
+            shutdown = getattr(page, "shutdown", None)
+            if callable(shutdown):
+                try:
+                    shutdown()
+                except Exception as exc:
+                    self.log(f"[Warning] {attr} shutdown: {exc}")
+
     def closeEvent(self, event):
         self.log("[System] AayDocCapio closed.")
+        # Join any worker thread that parents a widget, so Qt never destroys a
+        # live QThread (which aborts the process without a traceback).
+        self._shutdown_worker_threads()
         from automation.emailer import log_session_end
         log_session_end()
         if hasattr(self, "_tray"):
@@ -3588,7 +3611,7 @@ class AayDocCapioApp(QMainWindow):
         tr = QHBoxLayout(tab_row)
         tr.setContentsMargins(24, 8, 24, 8)
         tr.setSpacing(4)
-        labels = ["Actions", "Download Documents", "Proceedings"]
+        labels = ["Actions", "Download Documents", "Proceedings", "Returns"]
         self._gst_tab_btns = []
         for i, label in enumerate(labels):
             btn = self._mk_it_tab_btn(label, 0)
@@ -3622,6 +3645,10 @@ class AayDocCapioApp(QMainWindow):
             "Notices & Orders",
             "Every downloaded GST notice, order, reply and attachment for all clients, in one place.",
             "list", lambda: self._switch_gst_tab(2)), 0, 1)
+        grid.addWidget(self._mk_action_card(
+            "Returns & Ledgers",
+            "Download GSTR-1, 2A, 2B, 3B and ledger data for a client, one report at a time.",
+            "document", lambda: self._switch_gst_tab(3)), 1, 0)
         for col in range(2):
             grid.setColumnStretch(col, 1)
         av.addLayout(grid)
@@ -3646,6 +3673,27 @@ class AayDocCapioApp(QMainWindow):
             fl = QVBoxLayout(fallback)
             fl.setContentsMargins(24, 24, 24, 24)
             fl.addWidget(_lbl("GST Proceedings view could not load.", 14, bold=True))
+            fl.addWidget(_lbl(str(exc), 11, color=_t().text_muted))
+            fl.addStretch(1)
+            self._gst_stack.addWidget(fallback)
+
+        # ── Tab 3: Returns (F-51) ────────────────────────────────────────────
+        try:
+            from ui.gst_returns import GstReturnsPage
+            self._gst_returns = GstReturnsPage(
+                self.vault,
+                lambda: getattr(self, "assessee_list", []) or [],
+                self.log,
+                self,
+            )
+            self._gst_stack.addWidget(self._gst_returns)
+        except Exception as exc:
+            self._gst_returns = None
+            self.log(f"[Error] GST Returns page failed to build: {exc}")
+            fallback = QWidget()
+            fl = QVBoxLayout(fallback)
+            fl.setContentsMargins(24, 24, 24, 24)
+            fl.addWidget(_lbl("GST Returns view could not load.", 14, bold=True))
             fl.addWidget(_lbl(str(exc), 11, color=_t().text_muted))
             fl.addStretch(1)
             self._gst_stack.addWidget(fallback)
@@ -3737,6 +3785,13 @@ class AayDocCapioApp(QMainWindow):
                     ws.refresh()
                 except Exception as exc:
                     self.log(f"[Error] GST Proceedings refresh failed: {exc}")
+        if idx == 3:
+            page = getattr(self, "_gst_returns", None)
+            if page is not None:
+                try:
+                    page.refresh()
+                except Exception as exc:
+                    self.log(f"[Error] GST Returns refresh failed: {exc}")
         label = getattr(self, "_gst_tab_btns", [])
         self._on_hub_changed("GST", label[idx].text() if idx < len(label) else "")
 
@@ -8348,7 +8403,29 @@ if __name__ == "__main__":
 
     try:
         _diag("Step 1: QApplication()")
-        # Suppress harmless font-db OpenType warnings from QFontComboBox scanning
+        # PyQt6 answers an unhandled exception in a slot with a hard abort: the
+        # whole app dies with no traceback in app.log — one typo in any slot
+        # (a NameError in a table refresh did exactly this) takes the process
+        # down. Log the traceback instead and keep running.
+        def _log_unhandled(exc_type, exc_value, exc_tb):
+            import traceback
+            text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+            try:
+                logging.getLogger().error("[Unhandled] %s", text.rstrip())
+            except Exception:
+                pass
+            try:
+                sys.stderr.write(text)
+            except Exception:
+                pass
+        sys.excepthook = _log_unhandled
+
+        def _log_unhandled_thread(args):
+            # threading.ExceptHookArgs has no .exc_traceback; build the traceback
+            # from the exception value's own __traceback__.
+            tb = getattr(args.exc_value, "__traceback__", None)
+            _log_unhandled(args.exc_type, args.exc_value, tb)
+        threading.excepthook = _log_unhandled_thread        # Suppress harmless font-db OpenType warnings from QFontComboBox scanning
         from PyQt6.QtCore import qInstallMessageHandler
         def _qt_msg_filter(msg_type, context, msg):
             if "OpenType support missing" in msg or "qt.text.font.db" in msg:

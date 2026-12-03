@@ -1,0 +1,130 @@
+"""GST Returns page tests (F-51) — offscreen, synthetic data only."""
+
+from __future__ import annotations
+
+import os
+
+import pytest
+
+from core.gst_returns.model import Provenance, ReturnRecord
+from core.gst_returns.query import client_folder, preview_tables
+from core.gst_returns.store import attach_file, upsert_return
+from ui.gst_returns import GstReportViewer, GstReturnsPage
+
+pytestmark = pytest.mark.gui
+
+
+class _Vault:
+    def __init__(self, root: str):
+        self._root = root
+
+    def get_setting(self, key, default=None):
+        if key == "download_root_dir":
+            return self._root
+        return default
+
+
+CLIENT = {
+    "id": "c1",
+    "name": "Sample Client",
+    "pan": "AABCP1234F",
+    "gst_username": "GSTLOGIN01",
+    "gst_password": "testpass",
+    "gstin": "00AAAAA0000A0Z0",
+}
+
+
+def _page(qapp, tmp_path):
+    return GstReturnsPage(_Vault(str(tmp_path)), lambda: [CLIENT], lambda _m: None)
+
+
+def test_client_folder_matches_app_naming(tmp_path):
+    folder = client_folder(str(tmp_path), CLIENT)
+    assert folder.endswith("AABCP1234F-Sample Client")
+
+
+def test_page_lists_every_report_for_the_selected_client(qapp, tmp_path):
+    page = _page(qapp, tmp_path)
+    try:
+        assert page._client_combo.count() == 1
+        assert page._table.rowCount() == 11
+        titles = [page._table.item(row, 0).text()
+                  for row in range(page._table.rowCount())]
+        assert "GSTR-1" in titles and "GSTR-3B" in titles
+        assert "Electronic Cash Ledger" in titles
+    finally:
+        page.deleteLater()
+
+
+def test_page_lists_years_newest_first(qapp, tmp_path):
+    page = _page(qapp, tmp_path)
+    try:
+        years = [page._fy_combo.itemText(i) for i in range(page._fy_combo.count())]
+        assert years[0] > years[1]
+        assert "2017-18" in years
+        periods = [page._period_combo.itemText(i)
+                   for i in range(page._period_combo.count())]
+        assert periods[0].startswith("Full year")
+        assert "Apr" in periods[1]
+    finally:
+        page.deleteLater()
+
+
+def test_selecting_a_stored_report_enables_view(qapp, tmp_path):
+    client_dir = client_folder(str(tmp_path), CLIENT)
+    period = "102026"
+    fy = "2026-27"
+    folder = os.path.join(client_dir, "GST-Returns", fy, "GSTR3B")
+    os.makedirs(folder, exist_ok=True)
+    json_path = os.path.join(folder, "GSTR3B_00AAAAA0000A0Z0_102026.json")
+    with open(json_path, "w", encoding="utf-8") as handle:
+        handle.write('{"data": {"osup_det": {"txval": "1000", "iamt": "180"}}}')
+
+    record = ReturnRecord(
+        report_uid="gstret:test", client_key="AABCP1234F-Sample Client",
+        gstin=CLIENT["gstin"], fy_key=fy, period_key=period,
+        report_code="GSTR3B", status="ok", provenance=Provenance())
+    attach_file(client_dir, record.files, json_path, format="json")
+    upsert_return(client_dir, record)
+
+    page = _page(qapp, tmp_path)
+    try:
+        index = page._fy_combo.findText(fy)
+        page._fy_combo.setCurrentIndex(index)
+        period_index = page._period_combo.findData(period)
+        page._period_combo.setCurrentIndex(period_index)
+
+        row = next(row for row in range(page._table.rowCount())
+                   if page._table.item(row, 0).text() == "GSTR-3B")
+        assert page._table.item(row, 3).text() == "Downloaded"
+        page._table.setCurrentCell(row, 0)
+        assert page._selected_code() == "GSTR3B"
+        assert page._row_record("GSTR3B") is not None
+        assert page._view_btn.isEnabled()
+    finally:
+        page.deleteLater()
+
+
+def test_viewer_builds_tables_from_the_stored_json(qapp, tmp_path):
+    client_dir = client_folder(str(tmp_path), CLIENT)
+    folder = os.path.join(client_dir, "GST-Returns", "2026-27", "GSTR1")
+    os.makedirs(folder, exist_ok=True)
+    json_path = os.path.join(folder, "GSTR1_00AAAAA0000A0Z0_102026.json")
+    with open(json_path, "w", encoding="utf-8") as handle:
+        handle.write('{"b2b": [{"ctin": "11BBBBB1111B1Z1", "inv": ['
+                     '{"inum": "INV-1", "idt": "01-10-2026", "val": "118",'
+                     ' "itms": [{"num": 1, "itm_det": {"txval": "100", "iamt": "18"}}]}]}]}')
+    record = ReturnRecord(
+        report_uid="gstret:g1", client_key="AABCP1234F-Sample Client",
+        gstin=CLIENT["gstin"], fy_key="2026-27", period_key="102026",
+        report_code="GSTR1", status="ok", provenance=Provenance())
+    attach_file(client_dir, record.files, json_path, format="json")
+    upsert_return(client_dir, record)
+
+    tables = preview_tables(client_dir, record)
+    assert any(table.name == "B2B" for table in tables)
+    dialog = GstReportViewer(client_dir, record)
+    try:
+        assert dialog.windowTitle().startswith("GSTR-1")
+    finally:
+        dialog.deleteLater()
