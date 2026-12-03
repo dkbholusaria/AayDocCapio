@@ -10,6 +10,7 @@ import zipfile
 
 from core.gst_returns.model import (
     STATUS_NO_RECORDS,
+    STATUS_NOT_FILED,
     STATUS_OK,
     Period,
     ReportTable,

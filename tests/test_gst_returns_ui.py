@@ -47,10 +47,11 @@ def test_page_lists_every_report_for_the_selected_client(qapp, tmp_path):
     page = _page(qapp, tmp_path)
     try:
         assert page._client_combo.count() == 1
-        assert page._table.rowCount() == 4
+        assert page._table.rowCount() == 11
         titles = [page._table.item(row, 0).text()
                   for row in range(page._table.rowCount())]
         assert "GSTR-1" in titles and "GSTR-3B" in titles
+        assert "Electronic Cash Ledger" in titles
     finally:
         page.deleteLater()
 

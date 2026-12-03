@@ -712,8 +712,12 @@ async def check_availability(session: GstSession, periods: list[Period],
 LEDGER_APIS = {
     "CASH": (PAYMENT_HOST, "/payment/auth/api/cashdetls", "dates"),
     "CREDIT": (RETURN_HOST, "/returns/auth/api/itcdtls", "dates"),
+    "LIABILITY_I": (RETURN_HOST, "/returns/auth/api/retdtl", "periods"),
+    "LIABILITY_II": (RETURN_HOST, "/returns/auth/api/getopenliabilities", "none"),
     "REVERSAL": (RETURN_HOST, "/returns/auth/internalapi/getRevRclmDetls", "dates"),
     "RCM": (RETURN_HOST, "/returns/auth/internalapi/getRcmDetls", "dates"),
+    "NEGATIVE_LIABILITY": ("statement.gst.gov.in",
+                           "/ledgersw/auth/api/getnegliabdet", "dates"),
 }
 
 
@@ -742,36 +746,92 @@ def ledger_url(code: str, start: date, end: date, client: dict) -> str:
 async def download_ledger(session: GstSession, client_dir: str, client: dict,
                           code: str, start: date, end: date, *,
                           code_windows: bool = True) -> list[dict]:
-    """Fetch one ledger over a date range, chunked to the portal's 12 months."""
+    """Fetch one ledger over a date range, chunked to the portal's 12 months.
+
+    Each window is stored as a raw JSON/CSV file plus an app-built workbook,
+    and remembered as a ``ReturnRecord`` so the Returns page lists it like any
+    other report.
+    """
     windows = ledger_windows(start, end) if code_windows else [(start, end)]
     results = []
-    if code == "CASH" and not await session.open_cash_ledger():
+    gstin = str(client.get("gstin") or client.get("gst_username") or "")
+    if code == "CASH" and windows and not await session.open_cash_ledger():
         session.log("[GST] Cash ledger page not reachable")
+    definition = get_report(code.upper())
     for window_start, window_end in windows:
         url = ledger_url(code, window_start, window_end, client)
         if not url:
             results.append({"ledger": code, "status": STATUS_NOT_APPLICABLE,
                             "message": "Route not captured yet"})
             continue
-        payload = await session.get_json(url, timeout_ms=90000)
-        body = payload.get("body")
+        body, error = await portal_json(session, url, attempts=3,
+                                        recover=session.open_returns)
         status = STATUS_OK
         message = ""
-        if not isinstance(body, dict):
-            status, message = STATUS_FAILED, "No response"
-        elif _no_data(body) or not _ledger_rows(body):
-            status, message = STATUS_NOT_APPLICABLE, "No records in this window"
-        if status == STATUS_OK:
-            gstin = str(client.get("gstin") or client.get("gst_username") or "")
-            target = ledger_path(client_dir, _fy_of(window_start), code, gstin,
-                                 window_start.isoformat(), window_end.isoformat())
-            _write_json(target, body)
-            results.append({"ledger": code, "status": status,
-                            "path": target, "message": message,
-                            "rows": len(_ledger_rows(body))})
+        if body is None:
+            status, message = STATUS_FAILED, error or "No response"
         else:
+            rows = _ledger_rows(body if isinstance(body, dict) else {})
+            if _no_data(body if isinstance(body, dict) else {}) or not rows:
+                status, message = STATUS_NOT_APPLICABLE, "No records in this window"
+        if status != STATUS_OK:
             results.append({"ledger": code, "status": status, "message": message})
+            continue
+        fy_key = _fy_of(window_start)
+        target = ledger_path(client_dir, fy_key, code, gstin,
+                             window_start.isoformat(), window_end.isoformat())
+        _write_json(target, body)
+        record = ReturnRecord(
+            report_uid=report_uid(os.path.basename(client_dir), gstin, code,
+                                  f"{window_start:%Y%m%d}-{window_end:%Y%m%d}"),
+            client_key=os.path.basename(client_dir), gstin=gstin, fy_key=fy_key,
+            period_key=f"{window_start:%Y%m%d}-{window_end:%Y%m%d}",
+            report_code=code, status=STATUS_OK, fetched_at=_now(),
+            source_host=definition.host,
+            portal_status="READY",
+            provenance=Provenance(host=definition.host,
+                                  endpoint_path=url.split("?")[0],
+                                  params={"from": window_start.isoformat(),
+                                          "to": window_end.isoformat()}),
+        )
+        attach_file(client_dir, record.files, target, format="json")
+        build_ledger_workbook(client_dir, record)
+        upsert_return(client_dir, record)
+        results.append({"ledger": code, "status": status, "path": target,
+                        "message": message, "rows": len(rows)})
     return results
+
+
+def build_ledger_workbook(client_dir: str, record: ReturnRecord) -> str | None:
+    """Write the ledger workbook beside its stored file."""
+    from core.gst_returns.ledger_tables import ledger_tables
+    from core.gst_returns.query import load_payload
+    from core.gst_returns.workbook import write_workbook
+    try:
+        payload = load_payload(client_dir, record)
+    except Exception:
+        payload = None
+    if payload is None:
+        return None
+    tables = ledger_tables(payload, record.report_code, gstin=record.gstin)
+    paths = [os.path.join(client_dir, item.rel_path.replace("/", os.sep))
+             for item in record.files]
+    folder = os.path.dirname(paths[0]) if paths else client_dir
+    name = f"{record.report_code}_{safe_segment(record.gstin)}_{record.period_key}.xlsx"
+    target = dedupe_path(folder, name)
+    header = {
+        "Ledger": get_report(record.report_code).display,
+        "GSTIN": record.gstin,
+        "From": record.period_key.split("-")[0],
+        "To": record.period_key.split("-")[-1],
+        "Source": "GST portal (Excel built by the app)",
+    }
+    try:
+        write_workbook(target, tables, {k: v for k, v in header.items() if v})
+    except Exception:
+        return None
+    attach_file(client_dir, record.files, target, format="xlsx", origin="built")
+    return target
 
 
 def _ledger_rows(payload: dict) -> list:

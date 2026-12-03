@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-from datetime import date
+from datetime import date, timedelta
 
 from PyQt6.QtCore import QThread, Qt, QUrl, pyqtSignal
 from PyQt6.QtGui import QDesktopServices
@@ -38,7 +38,7 @@ from core.gst_returns.query import (
     preview_tables,
     records_for,
 )
-from core.gst_returns.registry import get_report, returns
+from core.gst_returns.registry import get_report, ledgers, returns
 from ui._theme import _t
 from ui.eproc_ui_kit import _muted, _panel
 from ui.helpers import _btn, _lbl
@@ -47,10 +47,31 @@ _MONTHS = ("April", "May", "June", "July", "August", "September",
            "October", "November", "December", "January", "February", "March")
 
 
+class _Stopped(Exception):
+    """Raised inside the download coroutine when the page asks it to stop."""
+
+
+def _checkpoint(stop) -> None:
+    """Cooperative cancellation point: abort the fetch when asked to stop."""
+    if stop():
+        raise _Stopped()
+
+
 def _current_fy(today: date | None = None) -> str:
     today = today or date.today()
     start = today.year if today.month >= 4 else today.year - 1
     return f"{start}-{str(start + 1)[-2:]}"
+
+
+def _period_end(period_key: str) -> date:
+    """Last day of a month period, clamped to today (ledger ranges end today)."""
+    year, month = int(period_key[2:]), int(period_key[:2])
+    if month == 12:
+        last = date(year + 1, 1, 1) - timedelta(days=1)
+    else:
+        last = date(year, month + 1, 1) - timedelta(days=1)
+    today = date.today()
+    return min(last, today)
 
 
 def _client_label(client: dict) -> str:
@@ -93,15 +114,25 @@ class _DownloadWorker(QThread):
     def run(self) -> None:
         try:
             results = asyncio.run(self._run())
+            if self._stop:
+                return  # cancelled: the page is being torn down, do not signal it
             self.completed.emit(results)
+        except _Stopped:
+            pass
+        except RuntimeError as exc:
+            # Emitting to a QWidget that Qt already deleted raises RuntimeError;
+            # that is a normal shutdown race, not a failure worth reporting.
+            if not self._stop:
+                self.failed.emit(str(exc)[:300])
         except Exception as exc:
-            self.failed.emit(str(exc)[:300])
+            if not self._stop:
+                self.failed.emit(str(exc)[:300])
 
     async def _run(self) -> list[dict]:
         from playwright.async_api import async_playwright
         from automation.gst.login import login_gst
         from automation.gst.returns import (
-            GstSession, download_return, period_kind,
+            GstSession, download_ledger, download_return, period_kind,
         )
 
         results: list[dict] = []
@@ -135,21 +166,42 @@ class _DownloadWorker(QThread):
 
                 total = max(1, len(self._codes) * len(self._period_keys))
                 done = 0
+                meta_cache: dict = {}
                 for period_key in self._period_keys:
-                    if self._stop:
-                        break
+                    _checkpoint(lambda: self._stop)
+                    until = _period_end(period_key)
+                    start = date(int(period_key[2:]), int(period_key[:2]), 1)
                     period = Period.parse(period_key, kind=period_kind(period_key))
                     for code in self._codes:
-                        if self._stop:
-                            break
+                        _checkpoint(lambda: self._stop)
                         done += 1
                         definition = get_report(code)
                         self.progress.emit(
                             f"Fetching {definition.display} for {period.label} "
                             f"({done}/{total})…")
+                        if definition.is_ledger:
+                            outcomes = await download_ledger(
+                                session, self._client_dir, self._client, code,
+                                start, until)
+                            ok = sum(1 for item in outcomes
+                                     if item.get("status") == "ok")
+                            skipped = sum(1 for item in outcomes
+                                          if item.get("status") != "ok")
+                            results.append({
+                                "report": definition.display,
+                                "period": period.label,
+                                "status": "ok" if ok else (outcomes[0].get("status")
+                                                           if outcomes else "failed"),
+                                "message": "" if ok else (
+                                    outcomes[0].get("message", "") if outcomes else ""),
+                                "files": ok,
+                            })
+                            continue
                         record = await download_return(
                             session, self._client_dir, self._client, code, period,
-                            client_name=str(self._client.get("name") or ""))
+                            client_name=str(self._client.get("name") or ""),
+                            meta_cache=meta_cache)
+                        _checkpoint(lambda: self._stop)
                         results.append({
                             "report": definition.display,
                             "period": period.label,
@@ -445,6 +497,12 @@ class GstReturnsPage(QWidget):
         period = self._period_combo.currentData()
         if period and period != "full":
             record = find_record(client_dir, code, period, fy)
+            if record is None:
+                # Ledger windows are named by date range, not by month.
+                for candidate in records_for(client_dir, fy=fy, report_code=code):
+                    if candidate.period_key.startswith(period[:2] + period[2:]):
+                        record = candidate
+                        break
             return [record] if record else []
         return records_for(client_dir, fy=fy, report_code=code)
 
@@ -454,7 +512,7 @@ class GstReturnsPage(QWidget):
         period = self._period_combo.currentData()
         period_label = self._period_combo.currentText()
         self._rows = []
-        definitions = returns()
+        definitions = returns() + ledgers()
         self._table.setRowCount(len(definitions))
         for row, definition in enumerate(definitions):
             records = self._records_for(definition.code)
@@ -465,9 +523,11 @@ class GstReturnsPage(QWidget):
                 fetched = (latest.fetched_at or "")[:19] if latest else ""
             else:
                 stored = len(records)
+                expected = 1 if definition.is_ledger else 12
                 badge = (f"{stored} period(s) stored" if stored
                          else "Not downloaded")
-                token = "success" if stored >= 12 else ("warning" if stored else "muted")
+                token = ("success" if stored >= expected
+                         else ("warning" if stored else "muted"))
                 files = sum(len(record.files) for record in records)
                 fetched = max((record.fetched_at or "" for record in records),
                               default="")[:19]
@@ -481,9 +541,12 @@ class GstReturnsPage(QWidget):
                 "No GST-enabled client yet. Add a GST username and password "
                 "under Clients, then come back.")
         else:
+            count_returns = len(returns())
+            count_ledgers = len(ledgers())
             self._summary.setText(
-                f"{len(definitions)} report(s) · {client.get('name', '')} · "
-                f"FY {fy} · {period_label}. Tick reports or use Download on one row.")
+                f"{count_returns} return(s), {count_ledgers} ledger(s) · "
+                f"{client.get('name', '')} · FY {fy} · {period_label}. "
+                f"Tick rows and press Download Selected, or double-click a row.")
         self._download_btn.setEnabled(bool(client) and not self._running())
 
     def _set_row(self, row: int, definition, badge: str, token: str,
@@ -528,6 +591,30 @@ class GstReturnsPage(QWidget):
     def _running(self) -> bool:
         return bool(self._worker and self._worker.isRunning())
 
+    def shutdown(self, timeout_ms: int = 15000) -> None:
+        """Stop the download thread and wait for it before Qt destroys us.
+
+        A ``QThread`` still running while the widget that parents it is
+        deleted makes Qt abort the whole process ("QThread: Destroyed while
+        thread is still running") with no Python traceback. The application
+        calls this on close and whenever this page is torn down.
+        """
+        worker = self._worker
+        if worker is None:
+            return
+        if worker.isRunning():
+            worker.stop()
+            if not worker.wait(timeout_ms):
+                # Last resort: do not leave a live thread parented to a
+                # widget that is about to die.
+                worker.terminate()
+                worker.wait(2000)
+        self._worker = None
+
+    def closeEvent(self, event) -> None:
+        self.shutdown()
+        super().closeEvent(event)
+
     def _selected_codes(self) -> list[str]:
         codes = []
         for row in range(self._table.rowCount()):
@@ -545,15 +632,13 @@ class GstReturnsPage(QWidget):
         return str(item.data(Qt.ItemDataRole.UserRole) or "") if item else ""
 
     def _row_record(self, code: str):
-        client_dir = self._client_dir()
-        if not client_dir or not code:
+        if not code:
             return None
-        period = self._period_combo.currentData()
-        fy = self._fy_combo.currentText()
-        if period == "full":
-            records = records_for(client_dir, fy=fy, report_code=code)
-            return records[-1] if records else None
-        return find_record(client_dir, code, period, fy)
+        for entry in self._rows:
+            if entry["definition"].code == code:
+                records = entry["records"]
+                return records[-1] if records else None
+        return None
 
     def _view_selected(self) -> None:
         code = self._selected_code()

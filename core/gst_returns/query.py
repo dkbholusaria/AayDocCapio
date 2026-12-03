@@ -6,6 +6,7 @@ import json
 import os
 
 from core.gst_returns.model import ReturnRecord
+from core.gst_returns.registry import get_report
 from core.gst_returns.store import find_returns
 from core.gst_returns.tables import tables_for
 
@@ -48,6 +49,13 @@ def load_payload(client_dir: str, record: ReturnRecord):
     """Load the first JSON member of a record; the parts are separate files."""
     paths = json_files(client_dir, record)
     if not paths:
+        csv_paths = csv_files(client_dir, record)
+        if csv_paths:
+            try:
+                with open(csv_paths[0], "r", encoding="utf-8") as handle:
+                    return handle.read()
+            except OSError:
+                return None
         return None
     try:
         with open(paths[0], "r", encoding="utf-8") as handle:
@@ -56,14 +64,28 @@ def load_payload(client_dir: str, record: ReturnRecord):
         return None
 
 
+def csv_files(client_dir: str, record: ReturnRecord) -> list[str]:
+    paths = []
+    for item in record.files:
+        if item.format.lower() != "csv":
+            continue
+        path = os.path.join(client_dir, item.rel_path.replace("/", os.sep))
+        if os.path.isfile(path):
+            paths.append(path)
+    return paths
+
+
 def preview_tables(client_dir: str, record: ReturnRecord):
     payload = load_payload(client_dir, record)
     if payload is None:
         return []
+    if get_report(record.report_code).is_ledger:
+        from core.gst_returns.ledger_tables import ledger_tables
+        return ledger_tables(payload, record.report_code, gstin=record.gstin)
     return tables_for(record.report_code, payload)
 
 
 def has_preview(client_dir: str, record: ReturnRecord | None) -> bool:
     if record is None:
         return False
-    return bool(json_files(client_dir, record))
+    return bool(json_files(client_dir, record) or csv_files(client_dir, record))

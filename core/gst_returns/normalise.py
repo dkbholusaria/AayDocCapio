@@ -63,17 +63,23 @@ def _head_values(row: dict, head: str) -> dict:
         return out
 
     prefix = {"igst": "igst", "cgst": "cgst", "sgst": "sgst", "cess": "cess"}[head]
+    # ``camt``/``samt``/``iamt``/``csamt`` are the item-level names used by the
+    # return tables; ledger rows use the ``cgstTaxAmt`` family.
+    item_level = {"igst": "iamt", "cgst": "camt", "sgst": "samt", "cess": "csamt"}[head]
     mapping = {
-        "tx": f"{prefix}taxamt",
-        "intr": f"{prefix}intramt",
-        "pen": f"{prefix}penamt",
-        "fee": f"{prefix}feeamt",
-        "oth": f"{prefix}othamt",
-        "tot": f"{prefix}totamt",
+        "tx": (f"{prefix}taxamt", item_level),
+        "intr": (f"{prefix}intramt",),
+        "pen": (f"{prefix}penamt",),
+        "fee": (f"{prefix}feeamt",),
+        "oth": (f"{prefix}othamt",),
+        "tot": (f"{prefix}totamt",),
     }
-    out = {minor: money(lower.get(key)) for minor, key in mapping.items()}
-    if not _to_float(lower.get(mapping["tot"])):
-        out["tot"] = money(sum(_to_float(lower.get(mapping[m])) for m in
+    out = {}
+    for minor, keys in mapping.items():
+        value = next((lower[key] for key in keys if key in lower), None)
+        out[minor] = money(value)
+    if not _to_float(out["tot"]):
+        out["tot"] = money(sum(_to_float(out[m]) for m in
                                ("tx", "intr", "pen", "fee", "oth")))
     return out
 
