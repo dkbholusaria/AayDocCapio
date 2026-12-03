@@ -795,25 +795,32 @@ class EProceedingsWorkspace(QWidget):
             columns = 3 if self.width() >= 1500 else 2
         # F-55: group the cards under their client, so an "Of Other PAN/TAN"
         # proceeding sits inside the folder of the client it belongs to
-        # ("altaf hussain bhat  ›  Other PAN/TAN · SHAKTI TOOLS … — 143(3)").
+        # ("<representative> › Other PAN/TAN · <represented client>").
         if columns == 1:
-            last_owner = None
-            other_runs: dict[str, int] = {}
+            # Case list: client header, then that client's own cases, then one
+            # "Other PAN/TAN" group per represented client (F-55).
+            grouped: dict[str, list] = {}
             for case in cases:
-                owner = case.owner or case.name
-                if owner != last_owner:
-                    self._list_layout.addWidget(self._group_header(case))
-                    last_owner = owner
-                    other_runs = {}
-                umbrella = getattr(case.assessee, "umbrella", "")
-                if umbrella:
-                    other_runs[umbrella] = other_runs.get(umbrella, 0) + 1
-                    if other_runs[umbrella] == 1:
-                        self._list_layout.addWidget(
-                            self._other_pan_header(case, other_runs))
-                card = self._build_case_card(case, section, urgency)
-                self._case_cards.append(card)
-                self._list_layout.addWidget(card, 0)
+                grouped.setdefault(case.owner or case.name, []).append(case)
+            for owner, owned in grouped.items():
+                self._list_layout.addWidget(
+                    self._group_header(owned[0], len(owned)))
+                own = [c for c in owned if not getattr(c, "represented", False)]
+                other = [c for c in owned if getattr(c, "represented", False)]
+                for case in own:
+                    card = self._build_case_card(case, section, urgency)
+                    self._case_cards.append(card)
+                    self._list_layout.addWidget(card, 0)
+                runs: dict[str, list] = {}
+                for case in other:
+                    runs.setdefault(case.name, []).append(case)
+                for represented, run in runs.items():
+                    self._list_layout.addWidget(
+                        self._other_pan_header(owner, represented, len(run)))
+                    for case in run:
+                        card = self._build_case_card(case, section, urgency)
+                        self._case_cards.append(card)
+                        self._list_layout.addWidget(card, 0)
             self._list_layout.addStretch(1)
             self._list_layout.activate()
             content = self._list_scroll.widget()
@@ -854,7 +861,7 @@ class EProceedingsWorkspace(QWidget):
             f"border:{border}; border-radius:9px; }}"
             f"QFrame#EprocCaseCard:hover {{ border-color:{t.accent}; }}")
 
-    def _group_header(self, case) -> QWidget:
+    def _group_header(self, case, count: int = 0) -> QWidget:
         """Client header above the first of that client's cases."""
         t = _t()
         owner = case.owner or case.name
@@ -864,7 +871,8 @@ class EProceedingsWorkspace(QWidget):
         lay.setSpacing(6)
         name = _lbl(_short(owner, 30), 11, bold=True, color=t.text_primary)
         lay.addWidget(name, 1)
-        count = sum(1 for c in self._cases if (c.owner or c.name) == owner)
+        count = count or sum(1 for c in self._cases
+                             if (c.owner or c.name) == owner)
         lay.addWidget(_pill(f"{count} case{'s' if count != 1 else ''}",
                             t.bg_table_alt, t.text_muted))
         # Dashed rule under the client name so each client's block reads as
@@ -873,21 +881,27 @@ class EProceedingsWorkspace(QWidget):
             f"QFrame {{ border:none; border-bottom:1px dashed {t.border}; }}")
         return host
 
-    def _other_pan_header(self, case, runs: dict) -> QWidget:
-        """Sub-header that opens the 'Of Other PAN/TAN' runs inside one
-        client: who the login is, and for whom each run is."""
+    def _other_pan_header(self, owner: str, represented: str,
+                          count: int) -> QWidget:
+        """Sub-header for one represented client's cases inside the owner's
+        block: 'Other PAN/TAN › <client> · represented by <owner>'."""
         t = _t()
-        umbrella = case.assessee.umbrella or ""
-        host = QWidget()
+        host = QFrame()
+        host.setObjectName("EprocOtherPanBand")
+        host.setStyleSheet(
+            f"QFrame#EprocOtherPanBand {{ background:{t.accent_light};"
+            f"border:none; border-left:3px solid {t.accent};"
+            f"border-radius:6px; }}")
         lay = QHBoxLayout(host)
-        lay.setContentsMargins(16, 4, 2, 2)
+        lay.setContentsMargins(8, 4, 6, 4)
         lay.setSpacing(6)
-        label = _lbl(f"Other PAN/TAN  ·  {_short(umbrella, 24)}",
-                     10, bold=True, color=t.text_muted)
-        lay.addWidget(label, 0)
-        lay.addWidget(_pill(case.name, t.accent_light, t.accent))
-        lay.addWidget(_lbl(f"represented by {umbrella}", 9,
-                           color=t.text_muted))
+        lay.addWidget(_lbl("Other PAN/TAN", 9, bold=True, color=t.accent), 0)
+        lay.addWidget(_lbl("\u203a", 10, color=t.accent), 0)
+        lay.addWidget(_lbl(_short(represented, 22), 10, bold=True,
+                           color=t.text_primary), 0)
+        lay.addWidget(_pill(f"{count}", t.bg_table_alt, t.text_primary), 0)
+        lay.addWidget(_lbl(f"represented by {_short(owner, 18)}", 9,
+                           color=t.text_muted), 0)
         lay.addStretch(1)
         return host
 
