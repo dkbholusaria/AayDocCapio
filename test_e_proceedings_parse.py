@@ -671,3 +671,73 @@ if __name__ == "__main__":
             print(f"ERROR {t.__name__}: {type(e).__name__}: {e}")
     print(f"\n{len(tests) - failed}/{len(tests)} passed")
     sys.exit(1 if failed else 0)
+
+
+# ------------------------------------------------ F-55: ownership / grouping
+
+def test_other_pan_case_keeps_owner_and_represented_flags(tmp_path):
+    import json as _json
+
+    from ui.eproceedings_model import build_cases
+
+    root = str(tmp_path)
+    eproc = os.path.join(root, "AABCP1235G-Representative", "TY_2026_27",
+                         "e-Proceedings")
+    own = os.path.join(eproc, "01-Issue_Letter")
+    os.makedirs(own)
+    with open(os.path.join(own, "_meta.json"), "w", encoding="utf-8") as f:
+        _json.dump({"proceeding": {"name": "Issue Letter", "ay": "2023-24",
+                                   "status": "Open"}, "notices": [],
+                    "orders": []}, f)
+    other = os.path.join(eproc, "of-other-pan", "AABCP1234F-Sample_Pvt_Ltd",
+                         "01-Assessment")
+    os.makedirs(other)
+    with open(os.path.join(other, "_meta.json"), "w", encoding="utf-8") as f:
+        _json.dump({
+            "proceeding": {"name": "Assessment u/s 143(3)", "ay": "2025-26",
+                           "status": "Open"},
+            "client": {"pan": "AABCP1234F", "name": "Sample Pvt Ltd"},
+            "notices": [], "orders": [],
+        }, f)
+
+    cases = build_cases(root, [
+        {"pan": "AABCP1235G", "name": "Representative"},
+        {"pan": "AABCP1234F", "name": "Sample Pvt Ltd"},
+    ])
+    assert len(cases) == 2
+    self_case = [c for c in cases if not c.represented][0]
+    rep_case = [c for c in cases if c.represented][0]
+
+    # The represented client keeps its own PAN/name ...
+    assert rep_case.pan == "AABCP1234F"
+    assert rep_case.name == "Sample Pvt Ltd"
+    # ... but is grouped under, and owned by, the representative's folder.
+    assert rep_case.owner == "Representative"
+    assert rep_case.assessee.umbrella == "Representative"
+    assert rep_case.id == "AABCP1235G:AABCP1234F:01:TY_2026_27"
+    assert self_case.owner == "Representative"
+    assert self_case.assessee.umbrella == "Representative"
+
+
+def test_other_pan_manual_close_state_survives_new_case_id(tmp_path):
+    import json as _json
+
+    from ui.eproceedings_model import build_cases
+
+    root = str(tmp_path)
+    eproc = os.path.join(root, "AABCP1235G-Representative", "TY_2026_27",
+                         "e-Proceedings")
+    other = os.path.join(eproc, "of-other-pan", "AABCP1234F-Sample_Pvt_Ltd",
+                         "01-Assessment")
+    os.makedirs(other)
+    with open(os.path.join(other, "_meta.json"), "w", encoding="utf-8") as f:
+        _json.dump({"proceeding": {"name": "Assessment", "ay": "2025-26",
+                                   "status": "Open"},
+                    "client": {"pan": "AABCP1234F", "name": "Sample Pvt Ltd"},
+                    "notices": [], "orders": []}, f)
+    # Closed under the old id scheme (before F-55).
+    state = {"AABCP1234F:01:TY_2026_27": {"closed": True}}
+    cases = build_cases(root, [{"pan": "AABCP1234F", "name": "Sample Pvt Ltd"}],
+                        state)
+    assert len(cases) == 1
+    assert cases[0].case_open is False

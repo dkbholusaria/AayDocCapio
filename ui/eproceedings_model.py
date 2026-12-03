@@ -211,6 +211,9 @@ class Case:
     # F-55: client whose e-Proceedings folder holds this case (see
     # Assessee.umbrella). Empty for older callers — falls back to ``name``.
     owner: str = ""
+    # True when this is an "Of Other PAN/TAN" proceeding: it belongs to the
+    # represented client, but lives in the owner's folder.
+    represented: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -1167,8 +1170,8 @@ def build_cases(root: str, assessees: list[dict],
         scan_roots = [(eproc_root, ("", ""))]
         try:
             scan_roots.extend(
-                (path, (assessee_name, ident))
-                for path, ident in _other_pan_roots(eproc_root).items())
+                (path, (assessee_name, pan))
+                for path in _other_pan_roots(eproc_root))
         except OSError:
             pass
 
@@ -1232,8 +1235,8 @@ def build_cases(root: str, assessees: list[dict],
                 else:
                     docs = _build_legacy_docs(case_id, proc_name, proc_dir)
 
-                case_assessee.umbrella = (
-                    assessee_name if case_pan != pan else "")
+                # F-55: label the owning login on the case for the UI.
+                case_assessee.umbrella = assessee_name
                 case = Case(
                     id=case_id,
                     pan=case_pan,
@@ -1243,6 +1246,7 @@ def build_cases(root: str, assessees: list[dict],
                     remanded=False,
                     assessee=case_assessee,
                     owner=assessee_name,
+                    represented=(case_pan != pan),
                     docs=docs,
                     appeals=[],
                     proc_name=proc_name,
@@ -1300,7 +1304,11 @@ def build_cases(root: str, assessees: list[dict],
                     doc.urg = _compute_urgency(doc, current)
                 case.remanded = any(doc.kind == "remand" for doc in case.docs)
 
-            cases.append(case)
+                # Each proceeding is its own case, carrying the PAN, owner
+                # and represented flag decided above. A proceeding folder is
+                # never listed under two roots; guard against duplicates.
+                if not any(existing.id == case.id for existing in cases):
+                    cases.append(case)
 
     cases.sort(key=lambda case: (case.name.lower(), case.id))
     return cases
