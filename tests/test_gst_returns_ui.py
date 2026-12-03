@@ -128,3 +128,43 @@ def test_viewer_builds_tables_from_the_stored_json(qapp, tmp_path):
         assert dialog.windowTitle().startswith("GSTR-1")
     finally:
         dialog.deleteLater()
+
+
+def test_period_helpers_clamp_to_today_and_fy_start():
+    from datetime import date
+    from ui.gst_returns import _fy_start, _period_end
+
+    assert _fy_start("2026-27") == date(2026, 4, 1)
+    assert _period_end("102026") == date(2026, 10, 31)
+    # A month that has not finished returns today, never a future date.
+    future = f"{date.today().month:02d}{date.today().year}"
+    assert _period_end(future) <= date.today()
+
+
+def test_ledger_rows_are_listed_for_the_selected_month(qapp, tmp_path):
+    client_dir = client_folder(str(tmp_path), CLIENT)
+    folder = os.path.join(client_dir, "GST-Returns", "2026-27", "CASH")
+    os.makedirs(folder, exist_ok=True)
+    json_path = os.path.join(folder, "CASH_00AAAAA0000A0Z0_20261001-20261031.json")
+    with open(json_path, "w", encoding="utf-8") as handle:
+        handle.write('{"data": {"tr": [{"dt": "05/10/2026", "desc": "Payment",'
+                     ' "ref_no": "R1", "tr_typ": "Cr", "igstTaxAmt": "10"}]}}')
+    record = ReturnRecord(
+        report_uid="gstret:cash", client_key="AABCP1234F-Sample Client",
+        gstin=CLIENT["gstin"], fy_key="2026-27",
+        period_key="20261001-20261031", report_code="CASH", status="ok",
+        provenance=Provenance())
+    attach_file(client_dir, record.files, json_path, format="json")
+    upsert_return(client_dir, record)
+
+    page = _page(qapp, tmp_path)
+    try:
+        page._fy_combo.setCurrentIndex(page._fy_combo.findText("2026-27"))
+        page._period_combo.setCurrentIndex(page._period_combo.findData("102026"))
+        row = next(row for row in range(page._table.rowCount())
+                   if page._table.item(row, 0).text() == "Electronic Cash Ledger")
+        assert page._table.item(row, 3).text() == "Downloaded"
+        page._table.setCurrentCell(row, 0)
+        assert page._row_record("CASH") is not None
+    finally:
+        page.deleteLater()

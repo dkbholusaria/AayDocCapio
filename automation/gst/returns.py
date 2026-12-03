@@ -170,6 +170,8 @@ class GstSession:
         """Reach the returns dashboard, the host that owns the report APIs."""
         if "return.gst.gov.in" in self.page.url and "dashboard" in self.page.url:
             return True
+        if "return.gst.gov.in" not in self.page.url:
+            await self.open_welcome()
         for label in ("RETURN DASHBOARD", "CONTINUE TO DASHBOARD"):
             if await self.click_text(label):
                 await self.page.wait_for_timeout(6000)
@@ -772,7 +774,7 @@ def ledger_url(code: str, start: date, end: date, client: dict) -> str:
 
 async def download_ledger(session: GstSession, client_dir: str, client: dict,
                           code: str, start: date, end: date, *,
-                          code_windows: bool = True) -> list[dict]:
+                          code_windows: bool = True, force: bool = False) -> list[dict]:
     """Fetch one ledger over a date range, chunked to the portal's 12 months.
 
     Each window is stored as a raw JSON/CSV file plus an app-built workbook,
@@ -784,10 +786,21 @@ async def download_ledger(session: GstSession, client_dir: str, client: dict,
     gstin = str(client.get("gstin") or client.get("gst_username") or "")
     if code == "CASH" and windows and not await session.open_cash_ledger():
         session.log("[GST] Cash ledger page not reachable")
-    if code == "NEGATIVE_LIABILITY" and windows and not await session.open_negative_liability():
+    elif code == "NEGATIVE_LIABILITY" and windows and \
+            not await session.open_negative_liability():
         session.log("[GST] Negative liability page not reachable")
+    elif code not in {"CASH", "NEGATIVE_LIABILITY"} and windows:
+        await session.open_returns()
     definition = get_report(code.upper())
     for window_start, window_end in windows:
+        period_key = f"{window_start:%Y%m%d}-{window_end:%Y%m%d}"
+        existing = get_return(client_dir, _fy_of(window_start), definition.code,
+                              gstin, period_key)
+        if existing is not None and record_complete(client_dir, existing) and not force:
+            results.append({"ledger": code, "status": STATUS_OK,
+                            "path": "", "message": "already saved",
+                            "rows": 0})
+            continue
         url = ledger_url(code, window_start, window_end, client)
         if not url:
             results.append({"ledger": code, "status": STATUS_NOT_APPLICABLE,
@@ -812,9 +825,9 @@ async def download_ledger(session: GstSession, client_dir: str, client: dict,
         _write_json(target, body)
         record = ReturnRecord(
             report_uid=report_uid(os.path.basename(client_dir), gstin, code,
-                                  f"{window_start:%Y%m%d}-{window_end:%Y%m%d}"),
+                                  period_key),
             client_key=os.path.basename(client_dir), gstin=gstin, fy_key=fy_key,
-            period_key=f"{window_start:%Y%m%d}-{window_end:%Y%m%d}",
+            period_key=period_key,
             report_code=code, status=STATUS_OK, fetched_at=_now(),
             source_host=definition.host,
             portal_status="READY",
