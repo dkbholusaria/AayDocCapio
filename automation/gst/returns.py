@@ -229,6 +229,30 @@ class GstSession:
         return ("payment.gst.gov.in" in self.page.url
                 and "accessdenied" not in self.page.url)
 
+    async def open_negative_liability(self) -> bool:
+        if "statement.gst.gov.in" in self.page.url:
+            return True
+        await self.open_welcome()
+        clicked = await self.click_text(
+            "Negative liability statement - Regular Taxpayers")
+        if not clicked:
+            clicked = await self.click_text("Negative liability statement")
+        await self.page.wait_for_timeout(5000)
+        target = next((p for p in self.page.context.pages
+                       if "statement.gst.gov.in" in p.url), None)
+        if target is not None:
+            self.page = target
+        if "statement.gst.gov.in" not in self.page.url:
+            try:
+                await self.page.goto(
+                    "https://statement.gst.gov.in/ledgersw/auth/ledgers/negliabreg",
+                    wait_until="domcontentloaded", timeout=60000)
+                await self.page.wait_for_timeout(3500)
+            except Exception:
+                return False
+        return ("statement.gst.gov.in" in self.page.url
+                and "accessdenied" not in self.page.url)
+
 
 # --------------------------------------------------------------------------
 # Period, status and helpers
@@ -739,7 +763,10 @@ def ledger_url(code: str, start: date, end: date, client: dict) -> str:
         return (f"https://{RETURN_HOST}/returns/auth/api/retdtl"
                 f"?fdate={start:%m%Y}&to_dt={end:%m%Y}&gstin={gstin}")
     if code == "LIABILITY_II":
-        return (f"https://{RETURN_HOST}/returns/auth/api/getopenliabilities")
+        return f"https://{RETURN_HOST}/returns/auth/api/getopenliabilities"
+    if code == "NEGATIVE_LIABILITY":
+        return (f"https://statement.gst.gov.in/ledgersw/auth/api/getnegliabdet"
+                f"?frmdt={start:%d/%m/%Y}&todt={end:%d/%m/%Y}")
     return ""
 
 
@@ -757,6 +784,8 @@ async def download_ledger(session: GstSession, client_dir: str, client: dict,
     gstin = str(client.get("gstin") or client.get("gst_username") or "")
     if code == "CASH" and windows and not await session.open_cash_ledger():
         session.log("[GST] Cash ledger page not reachable")
+    if code == "NEGATIVE_LIABILITY" and windows and not await session.open_negative_liability():
+        session.log("[GST] Negative liability page not reachable")
     definition = get_report(code.upper())
     for window_start, window_end in windows:
         url = ledger_url(code, window_start, window_end, client)
