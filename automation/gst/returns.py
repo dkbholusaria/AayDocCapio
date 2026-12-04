@@ -9,6 +9,7 @@ download URLs.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import tempfile
 from dataclasses import dataclass, field
@@ -566,15 +567,17 @@ def _write_json(path: str, payload) -> None:
 
 def build_workbook(client_dir: str, record: ReturnRecord, *,
                    client_name: str = "", today: date | None = None) -> str | None:
-    """Build the Excel workbook beside the stored JSON, if the JSON is there."""
-    json_files = [os.path.join(client_dir, item.rel_path.replace("/", os.sep))
-                  for item in record.files if item.format == "json"]
-    json_files = [path for path in json_files if os.path.isfile(path)]
-    if not json_files:
+    """Build the Excel workbook beside the stored JSON, if the JSON is there.
+
+    Multi-file records (2A/2B split by the portal) are merged first, so the
+    workbook contains every row rather than only the first part.
+    """
+    from core.gst_returns.query import json_files as record_json_files
+    paths = record_json_files(client_dir, record)
+    if not paths:
         return None
-    import json
     tables: list[ReportTable] = []
-    for path in json_files:
+    for path in paths:
         try:
             with open(path, "r", encoding="utf-8") as handle:
                 payload = json.load(handle)
@@ -583,7 +586,7 @@ def build_workbook(client_dir: str, record: ReturnRecord, *,
         tables.extend(tables_for(record.report_code, payload))
     if not tables:
         return None
-    target_dir = os.path.dirname(json_files[0])
+    target_dir = os.path.dirname(paths[0])
     path = dedupe_path(target_dir, f"{record.report_code}_"
                                    f"{safe_segment(record.gstin)}_"
                                    f"{record.period_key}.xlsx")
@@ -609,6 +612,12 @@ async def download_return(session: GstSession, client_dir: str, client: dict,
     """Fetch one report for one period and store it with its workbook."""
     definition = get_report(report_code.upper())
     gstin = str(client.get("gstin") or client.get("gst_username") or "")
+    existing = get_return(client_dir, period.fy_key, definition.code, gstin,
+                          period.key)
+    if existing is not None and record_complete(client_dir, existing) and not force:
+        session.log(f"[GST] {definition.display} {period.key} already saved")
+        return existing
+
     target_dir = os.path.dirname(report_path(
         client_dir, period.fy_key, definition.code, gstin, period.key))
     os.makedirs(target_dir, exist_ok=True)
@@ -628,12 +637,6 @@ async def download_return(session: GstSession, client_dir: str, client: dict,
             await _return_meta(session, definition, period, cache=meta_cache)
     else:
         record.portal_status = "READY"
-
-    existing = get_return(client_dir, period.fy_key, definition.code, gstin,
-                          period.key)
-    if existing is not None and record_complete(client_dir, existing) and not force:
-        session.log(f"[GST] {definition.display} {period.key} already saved")
-        return existing
 
     if definition.requires_filing and str(record.portal_status).upper() in {"NF", "FRZ"}:
         record.status = STATUS_NOT_FILED

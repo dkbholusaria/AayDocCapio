@@ -428,6 +428,7 @@ class GstReturnsPage(QWidget):
         self._table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self._table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._table.cellDoubleClicked.connect(self._on_row_double_clicked)
+        self._table.itemChanged.connect(lambda _item: self._refresh_summary())
         self._table.verticalHeader().setVisible(False)
         self._table.verticalHeader().setDefaultSectionSize(40)
         header = self._table.horizontalHeader()
@@ -444,6 +445,17 @@ class GstReturnsPage(QWidget):
         self._download_btn = _btn("Download Selected", "primary", height=34)
         self._download_btn.clicked.connect(self._download_selected)
         actions.addWidget(self._download_btn)
+        self._select_all_btn = _btn("Select All", "outline", height=34)
+        self._select_all_btn.clicked.connect(lambda: self._set_all_checked(True))
+        actions.addWidget(self._select_all_btn)
+        self._clear_btn = _btn("Clear", "outline", height=34)
+        self._clear_btn.clicked.connect(lambda: self._set_all_checked(False))
+        actions.addWidget(self._clear_btn)
+        self._filed_only_btn = _btn("Select Filed Only", "outline", height=34)
+        self._filed_only_btn.setToolTip(
+            "Tick returns the portal shows as filed, plus every ledger.")
+        self._filed_only_btn.clicked.connect(self._select_filed_only)
+        actions.addWidget(self._filed_only_btn)
         self._stop_btn = _btn("Stop", "outline", height=34)
         self._stop_btn.clicked.connect(self._stop)
         self._stop_btn.setEnabled(False)
@@ -468,6 +480,8 @@ class GstReturnsPage(QWidget):
         outer.addWidget(self._progress)
         self._status = _muted("", 10)
         outer.addWidget(self._status)
+        self._destination = _muted("", 9)
+        outer.addWidget(self._destination)
 
     # ------------------------------------------------------------------
     # Refresh
@@ -602,6 +616,7 @@ class GstReturnsPage(QWidget):
                 f"{client.get('name', '')} · FY {fy} · {period_label}. "
                 f"Tick rows and press Download Selected, or double-click a row.")
         self._download_btn.setEnabled(bool(client) and not self._running())
+        self._refresh_summary()
 
     def _set_row(self, row: int, definition, badge: str, token: str,
                  files: int, fetched: str, period_label: str, latest) -> None:
@@ -638,6 +653,58 @@ class GstReturnsPage(QWidget):
             "success": t.success, "warning": t.warning,
             "error": t.error, "muted": t.text_muted,
         }.get(token, t.text_primary))
+
+    # ------------------------------------------------------------------
+    # Selection helpers
+    # ------------------------------------------------------------------
+    def _set_all_checked(self, checked: bool) -> None:
+        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+        for row in range(self._table.rowCount()):
+            item = self._table.item(row, 0)
+            if item is not None and item.flags() & Qt.ItemFlag.ItemIsUserCheckable:
+                item.setCheckState(state)
+        self._refresh_summary()
+
+    def _select_filed_only(self) -> None:
+        """Tick returns the portal reports as filed, and every ledger."""
+        for row in range(self._table.rowCount()):
+            item = self._table.item(row, 0)
+            if item is None or not (item.flags() & Qt.ItemFlag.ItemIsUserCheckable):
+                continue
+            entry = next((candidate for candidate in self._rows
+                          if candidate["definition"].code ==
+                          item.data(Qt.ItemDataRole.UserRole)), None)
+            definition = entry["definition"] if entry else None
+            state = Qt.CheckState.Checked
+            if definition is not None and not definition.is_ledger:
+                records = entry["records"]
+                filed = any(str((record.portal_status or "")).upper() == "FIL"
+                            for record in records)
+                state = Qt.CheckState.Checked if filed else Qt.CheckState.Unchecked
+            item.setCheckState(state)
+        self._refresh_summary()
+
+    def _refresh_summary(self) -> None:
+        """Keep the 'x of y selected' count and destination note current."""
+        total = self._table.rowCount()
+        chosen = len(self._selected_codes())
+        client = self._client()
+        if not client:
+            self._summary.setText(
+                "No GST-enabled client yet. Add a GST username and password "
+                "under Clients, then come back.")
+            self._destination.setText("")
+            return
+        fy = self._fy_combo.currentText()
+        period_label = self._period_combo.currentText()
+        self._summary.setText(
+            f"{chosen} of {total} selected · {client.get('name', '')} · "
+            f"FY {fy} · {period_label}. Tick rows and press Download Selected, "
+            f"or double-click a row.")
+        folder = self._client_dir()
+        self._destination.setText(
+            f"Files are saved under {folder}/GST-Returns and .../GST-Ledgers"
+            if folder else "")
 
     # ------------------------------------------------------------------
     # Download
@@ -761,11 +828,22 @@ class GstReturnsPage(QWidget):
 
     def _on_finished(self, results: list) -> None:
         self._set_busy(False)
-        saved = sum(1 for item in results if item.get("status") == "ok")
-        pending = sum(1 for item in results if item.get("status") == "pending")
-        failed = len(results) - saved - pending
+        by_status: dict[str, int] = {}
+        for item in results:
+            status = str(item.get("status") or "failed")
+            by_status[status] = by_status.get(status, 0) + 1
+        labels = {
+            "ok": "saved", "pending": "generating", "timeout": "timed out",
+            "not_filed": "not filed", "not_applicable": "no records",
+            "partial": "partial", "failed": "failed",
+        }
+        parts = [f"{count} {labels.get(status, status)}"
+                 for status, count in by_status.items()]
+        summary_dir = self._client_dir()
         self._status.setText(
-            f"Finished: {saved} saved, {pending} generating, {failed} not saved.")
+            "Finished — " + (", ".join(parts) if parts else "nothing requested")
+            + (f". Saved under {summary_dir}" if summary_dir and by_status.get("ok")
+               else ""))
         for item in results:
             if item.get("status") not in ("ok", "pending"):
                 self._log(f"[GST] {item.get('report')} {item.get('period')}: "

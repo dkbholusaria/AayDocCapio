@@ -91,3 +91,38 @@ def test_workbook_has_header_sheets_numbers_and_totals(tmp_path):
     total_row = sheet.max_row
     assert sheet.cell(row=total_row, column=1).value == "Total"
     assert sheet.cell(row=total_row, column=taxable_col).value == 1000
+
+
+def test_multi_part_payloads_are_merged_for_preview(tmp_path):
+    import json
+    import os
+    from core.gst_returns.model import Provenance, ReturnRecord
+    from core.gst_returns.query import load_payload, preview_tables
+    from core.gst_returns.store import attach_file, upsert_return
+
+    client_dir = str(tmp_path / "client")
+    folder = os.path.join(client_dir, "GST-Returns", "2024-25", "GSTR2A")
+    os.makedirs(folder, exist_ok=True)
+    part1 = os.path.join(folder, "GSTR2A_00AAAAA0000A0Z0_102024.json")
+    part2 = os.path.join(folder, "GSTR2A_00AAAAA0000A0Z0_102024_f2.json")
+    with open(part1, "w", encoding="utf-8") as handle:
+        json.dump({"b2b": [{"ctin": "11BBBBB1111B1Z1", "inv": [
+            {"inum": "A-1", "idt": "01-10-2024", "val": "118"}]}]}, handle)
+    with open(part2, "w", encoding="utf-8") as handle:
+        json.dump({"b2b": [{"ctin": "22CCCCC2222C2Z2", "inv": [
+            {"inum": "B-1", "idt": "02-10-2024", "val": "236"}]}]}, handle)
+
+    record = ReturnRecord(
+        report_uid="gstret:2a", client_key="client", gstin="00AAAAA0000A0Z0",
+        fy_key="2024-25", period_key="102024", report_code="GSTR2A",
+        status="ok", provenance=Provenance())
+    attach_file(client_dir, record.files, part1, format="json", part="main")
+    attach_file(client_dir, record.files, part2, format="json", part="f2")
+    upsert_return(client_dir, record)
+
+    payload = load_payload(client_dir, record)
+    assert len(payload["b2b"]) == 2
+    tables = preview_tables(client_dir, record)
+    b2b = next(table for table in tables if table.name == "B2B")
+    assert {row["Supplier GSTIN"] for row in b2b.rows} == {
+        "11BBBBB1111B1Z1", "22CCCCC2222C2Z2"}
