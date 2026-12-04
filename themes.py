@@ -91,6 +91,8 @@ class ThemeColors:
     error_bg:   str
     warning:    str
     warning_bg: str
+    info:       str
+    info_bg:    str
 
     # Live Logs panel (B-101) — intentionally theme-invariant: the log stays
     # dark in both themes, so these are defaults shared by every theme rather
@@ -167,6 +169,8 @@ THEMES: dict[str, ThemeColors] = {
         error_bg        = "#FEF2F2",
         warning         = "#B45309",
         warning_bg      = "#FFF7ED",
+        info            = "#1D4ED8",
+        info_bg         = "#EFF6FF",
     ),
 
     "dark": ThemeColors(
@@ -220,6 +224,8 @@ THEMES: dict[str, ThemeColors] = {
         error_bg        = "#2E1414",
         warning         = "#D97706",
         warning_bg      = "#2E2107",
+        info            = "#60A5FA",
+        info_bg         = "#0F2040",
     ),
 }
 
@@ -280,6 +286,7 @@ def contrast_checks(t: ThemeColors) -> list[tuple[str, str, str, float]]:
         ("success on success bg", t.success, t.success_bg, 4.5),
         ("error on error bg", t.error, t.error_bg, 4.5),
         ("warning on warning bg", t.warning, t.warning_bg, 4.5),
+        ("info on info bg", t.info, t.info_bg, 4.5),
         ("selected row text", t.row_selected_fg, t.row_selected_bg, 4.5),
         ("focus ring on window", t.border_focus, t.bg_window, 3.0),
         ("focus ring on panel", t.border_focus, t.bg_panel, 3.0),

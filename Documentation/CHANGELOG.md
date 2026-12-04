@@ -105,6 +105,12 @@ To force a fresh copy of a document, delete that file from the client folder and
 #### e-Proceedings now syncs incrementally (F-2)
 - **Repeat downloads no longer re-fetch everything** — each sync compares the portal's notices against what's already saved (by reference ID and issue date) and downloads **only new or changed documents**. A run over unchanged data finishes instantly with "✅ e-Proceedings — Up to date (N unchanged)" and creates no duplicates. Unchanged notices are still listed and viewable from the saved data.
 
+#### Screen colours now follow the theme everywhere (B-101, #101)
+- **One palette for the whole app** — the Activity Log panel, its header buttons, timestamps and the per-line success / error / warning / info colours were fixed colours written into the code, so they could drift out of step with the Light and Dark Navy themes. They now all come from the shared theme definition, so a theme switch changes them consistently
+- **Added the missing fourth status colour (info)**, so success, error, warning and info are each defined once and checked for readability in both themes
+- **The only fixed colours left are real brand colours** — Gmail, Outlook, Microsoft 365, Exchange, Yahoo and iCloud — each marked in the code as intentional
+- **An automatic check now fails the build** if a screen colour is written directly into the code instead of taken from the theme, or if any theme colour pair becomes too hard to read (below the WCAG AA threshold). This check also runs on every push and pull request, not just on a developer's machine
+
 ### Bug Fixes
 
 #### e-Proceedings keeps going when one order popup stays open (#135)
