@@ -694,7 +694,8 @@ class BatchProgressDialog(QDialog):
                  ay: str = "", stop_callback=None, resume_callback=None, skip_callback=None,
                  tray_callback=None, output_dir: str = "", parent=None,
                  id_label: str = "PAN", pause_callback=None, resume_pause_callback=None,
-                 restart_callback=None, skip_future_callback=None):
+                 restart_callback=None, skip_future_callback=None,
+                 extra_rows=None, show_modules=False):
         super().__init__(parent)
         self._stop_callback   = stop_callback
         self._resume_callback = resume_callback
@@ -714,7 +715,44 @@ class BatchProgressDialog(QDialog):
         # Client × Year, client-major order — matches the execution order in
         # app.py's _execute_batch (all doc types/years for client A, then B).
         self._client_year_pairs = [(tgt, spec) for tgt in targets for spec in year_specs]
+        # Non-client actions that also run in this batch (the scheduled
+        # auto-fetch puts its ITAT/GSTAT next-hearing fetches here). Each entry
+        # is {"ident", "name", "id_value", "ay_label"}; `ident` is the key the
+        # worker uses for set_status()/client_finished(), exactly like a PAN.
+        self._extra_rows = [dict(r) for r in (extra_rows or []) if r.get("ident")]
+        self._show_modules = bool(show_modules)
+        # One flat row list — client rows first, extra action rows after — so
+        # the table, progress bar and Excel report all count every action.
+        self._rows = []   # (ident, display_name, id_value, ay_label)
         self._path_by_key    = {}   # (pan, ay_label) → folder
+
+        _module_suffix = {}
+        if self._show_modules:
+            try:
+                from automation.eproc_scheduler import client_modules
+                _labels = {"it": "IT", "gst": "GST"}
+                for _tgt in targets:
+                    _ident = self._client_ident(_tgt)
+                    _mods = [_labels[m] for m in client_modules(_tgt) if m in _labels]
+                    if _mods:
+                        _module_suffix[_ident] = " + ".join(_mods)
+            except Exception:
+                _module_suffix = {}
+
+        for _tgt in targets:
+            _ident = self._client_ident(_tgt)
+            _name = _tgt.get("name", "—")
+            if _module_suffix.get(_ident):
+                _name = f"{_name}  [{_module_suffix[_ident]}]"
+            _id_value = (str(_tgt.get("pan", "")).strip().upper()
+                         or str(_tgt.get("gst_username", "")).strip())
+            for _spec in year_specs:
+                self._rows.append((_ident, _name, _id_value, _spec["ay_label"]))
+        for _extra in self._extra_rows:
+            self._rows.append((str(_extra["ident"]),
+                               str(_extra.get("name") or _extra["ident"]),
+                               str(_extra.get("id_value") or ""),
+                               str(_extra.get("ay_label") or "")))
 
         _doc_labels = {
             "26as":           "26AS",
@@ -730,12 +768,21 @@ class BatchProgressDialog(QDialog):
         mode_label = " + ".join(
             _doc_labels.get(d, d) for d in sorted(selected_docs)
         ) or "Batch Run"
+        if self._extra_rows:
+            _extra_kinds = []
+            for _r in self._extra_rows:
+                _kind = str(_r.get("kind") or "").upper()
+                if _kind and _kind not in _extra_kinds:
+                    _extra_kinds.append(_kind)
+            if _extra_kinds:
+                mode_label = (f"{mode_label} + {' + '.join(_extra_kinds)}"
+                              if mode_label != "Batch Run" else " + ".join(_extra_kinds))
         mode_label = f"Downloading {mode_label}" if mode_label != "Batch Run" else mode_label
         self._mode_label = mode_label
 
         self.setWindowTitle(f"{mode_label} — Batch Progress")
         self.setMinimumSize(900, 500)
-        self.resize(1060, min(160 + len(self._client_year_pairs) * 42, 720))
+        self.resize(1060, min(160 + len(self._rows) * 42, 720))
         self.setSizeGripEnabled(True)
         self.setWindowFlags(
             Qt.WindowType.Dialog |
@@ -7780,15 +7827,33 @@ class ReturnStatusTab(QWidget):
         self._audit_report_by_pan.update(results or {})
         self._refresh_table()
 
+    def set_audit_probe_running(self, running: bool):
+        """Disable the probe button while a portal audit check is in flight."""
+        btn = getattr(self, "_btn_audit_probe", None)
+        if btn is None:
+            return
+        btn.setEnabled(not running)
+        btn.setText("Checking…" if running else "Check Audit Reports")
+
     def probe_audit(self):
         """Ask the parent to run the portal audit probe for audit-applicable
-        clients of the selected AY. No-op if no callback was supplied."""
+        clients of the selected AY."""
         if not self._audit_probe:
+            QMessageBox.information(
+                self, "Audit Check Unavailable",
+                "Audit report checking is not available in this view.")
             return
         ay = self._current_ay()
+        if not ay:
+            return
         pans = [r["pan"] for r in self._client_rows() if r["audit_on"]]
-        if ay and pans:
-            self._audit_probe(ay, pans)
+        if not pans:
+            QMessageBox.information(
+                self, "No Audit-Applicable Clients",
+                "Mark at least one client as Audit Applicable for the selected year, "
+                "then click Check Audit Reports.")
+            return
+        self._audit_probe(ay, pans)
 
     def select_all_visible(self):
         for r in self._row_data:

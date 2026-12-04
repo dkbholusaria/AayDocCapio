@@ -489,19 +489,15 @@ def has_audit_report(download_root: str, pan: str, ay_value: str) -> bool | None
 
 
 _AUDIT_CATEGORY_RE = re.compile(r"3c[ab]\s*-\s*3cd", re.IGNORECASE)
+_AUDIT_ACT_TABS = (
+    "Forms as per Income Tax Act 2025",
+    "Forms as per Income Tax Act 1961",
+    "Forms as per Other Acts",
+)
 
 
-async def probe_audit_report(page, step) -> bool:
-    """Whether the portal lists an audit-report form (Form 3CB-3CD or
-    3CA-3CD) under Income Tax Forms for this already-logged-in client.
-
-    ``page`` must already be on the Income Tax Forms category-listing screen
-    (navigate_to_filed_forms()). Reads every visible ``.eachMatCardStyle``
-    card text and looks for a "3CB-3CD"/"3CA-3CD" form code — the same card
-    markup downloader_filed_forms._read_category_cards() uses. Returns True
-    if an audit-report category is present, False otherwise. Raises only on
-    page-level failure so the caller can fall back to has_audit_report()."""
-    cards = await page.evaluate("""() => {
+async def _read_audit_cards(page) -> list[str]:
+    return await page.evaluate("""() => {
         const visible = el => {
             const r = el.getBoundingClientRect();
             return r.width > 0 && r.height > 0;
@@ -510,10 +506,81 @@ async def probe_audit_report(page, step) -> bool:
             .filter(visible)
             .map(el => (el.innerText || '').replace(/\\s+/g, ' ').trim())
             .filter(Boolean);
-    }""")
-    for text in cards or []:
+    }""") or []
+
+
+def _cards_have_audit(cards: list[str]) -> str | None:
+    for text in cards:
         if _AUDIT_CATEGORY_RE.search(text):
-            step(f"Audit report form present on portal: {text[:80]}")
+            return text
+    return None
+
+
+async def _pager_click(page, label: str) -> bool:
+    try:
+        button = page.locator(f"button[aria-label='{label}']").first
+        if (await button.count() and await button.is_visible()
+                and not await button.is_disabled()):
+            await button.click()
+            await asyncio.sleep(2)
             return True
-    step(f"No audit-report (3CB-3CD/3CA-3CD) category found ({len(cards or [])} cards)")
+    except Exception:
+        pass
+    return False
+
+
+async def _scan_visible_cards_for_audit(page, step) -> bool:
+    """Scan current tab's cards (all paginator pages) for 3CB-3CD/3CA-3CD."""
+    await _pager_click(page, "First page")
+    for _ in range(50):
+        cards = await _read_audit_cards(page)
+        hit = _cards_have_audit(cards)
+        if hit:
+            step(f"Audit report form present on portal: {hit[:80]}")
+            return True
+        if not await _pager_click(page, "Next page"):
+            break
+    await _pager_click(page, "First page")
+    return False
+
+
+async def probe_audit_report(page, step) -> bool:
+    """Whether the portal lists an audit-report form (Form 3CB-3CD or
+    3CA-3CD) under Income Tax Forms for this already-logged-in client.
+
+    ``page`` must already be on the Income Tax Forms category-listing screen
+    (navigate_to_filed_forms()). Reads visible ``.eachMatCardStyle`` cards and
+    looks for a "3CB-3CD"/"3CA-3CD" form code. When the page exposes Act tabs
+    (real Playwright page), checks every Act tab and paginates through cards.
+    Returns True if an audit-report category is present, False otherwise.
+    Raises only on page-level failure so the caller can fall back to
+    has_audit_report()."""
+    # Fast path / test compatibility: check currently visible cards first.
+    cards = await _read_audit_cards(page)
+    hit = _cards_have_audit(cards)
+    if hit:
+        step(f"Audit report form present on portal: {hit[:80]}")
+        return True
+
+    # Only real Playwright pages expose locator; fake/unit-test pages don't.
+    if not hasattr(page, "locator"):
+        step(f"No audit-report (3CB-3CD/3CA-3CD) category found ({len(cards)} cards)")
+        return False
+
+    # Check all Act tabs (Income-tax Act 2025/1961/Other Acts).
+    for tab_label in _AUDIT_ACT_TABS:
+        try:
+            tab = page.locator(
+                f".mdc-tab:has-text('{tab_label}'), mat-tab-label:has-text('{tab_label}')"
+            ).first
+            if not await tab.count():
+                continue
+            await tab.click()
+            await asyncio.sleep(3)
+            if await _scan_visible_cards_for_audit(page, step):
+                return True
+        except Exception as e:
+            step(f"{tab_label}: audit scan skipped — {str(e)[:120]}")
+
+    step("No audit-report (3CB-3CD/3CA-3CD) category found across Act tabs")
     return False
