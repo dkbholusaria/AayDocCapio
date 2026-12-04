@@ -1,5 +1,5 @@
-import os, asyncio, re
-from playwright.async_api import Page
+import os, asyncio, re, time
+from playwright.async_api import Page, Locator
 from automation.downloader import update_browser_status
 from automation.diagnostics import capture_failure
 from automation.fs_util import is_present
@@ -51,6 +51,115 @@ async def _click_efile_168(page: Page, log_callback) -> None:
             except Exception:
                 pass
             await asyncio.sleep(5)
+
+
+# Exact label historically shipped on the ITD e-File -> Income Tax Returns
+# submenu. Kept as the first matcher, but NOT required: the live portal has
+# rendered this item as a `button` or an `a`, and its label has drifted
+# (e.g. dropping the ", Income Tax Act 2025" suffix), which used to make
+# `view_168.wait_for(...)` time out with no evidence saved. See issue #57.
+VIEW_FORM168_LABEL = "View Form 168, Income Tax Act 2025"
+
+
+def view_form168_matchers() -> list[dict]:
+    """Ordered (selector, has_text) matchers for the 'View Form 168' e-File
+    menu item, most specific first. `has_text=None` means no text filter.
+    Tag-agnostic (`.mat-mdc-menu-item` covers both `button` and `a`); the
+    final XPath fallback drops the Angular-Material class requirement
+    entirely so a portal markup change can't hide the item."""
+    return [
+        {"selector": ".mat-mdc-menu-item", "has_text": VIEW_FORM168_LABEL},
+        {"selector": ".mat-mdc-menu-item",
+         "has_text": re.compile(r"view\s+form\s+168", re.IGNORECASE)},
+        {"selector": ".mat-mdc-menu-item",
+         "has_text": re.compile(r"form\s+168", re.IGNORECASE)},
+        {"selector": "xpath=//*[contains(normalize-space(.), 'View Form 168')]",
+         "has_text": None},
+    ]
+
+
+def _view_form168_candidates(page: Page) -> list[Locator]:
+    return [page.locator(m["selector"], has_text=m["has_text"]).first
+            if m["has_text"] is not None else page.locator(m["selector"]).first
+            for m in view_form168_matchers()]
+
+
+async def _wait_first_visible(candidates: list[Locator], timeout_ms: float) -> Locator:
+    """Poll `candidates` and return the first currently-visible one.
+    Unlike chaining `wait_for` per candidate, the total wait is bounded by
+    `timeout_ms` no matter how many candidates there are."""
+    deadline = time.monotonic() + timeout_ms / 1000.0
+    while True:
+        for cand in candidates:
+            try:
+                if await cand.is_visible():
+                    return cand
+            except Exception:
+                pass
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Timeout {timeout_ms:.0f}ms exceeded: none of "
+                               f"{len(candidates)} candidate(s) became visible")
+        await asyncio.sleep(0.25)
+
+
+async def _log_visible_menu_items(page: Page, log_callback, prefix: str = "[168]") -> None:
+    """Log which menu items are actually on screen — evidence for label drift."""
+    try:
+        items = page.locator(".mat-mdc-menu-item:visible")
+        n = await items.count()
+        log_callback(f"{prefix} {n} visible menu item(s) at failure:")
+        for i in range(min(n, 40)):
+            try:
+                txt = (await items.nth(i).inner_text()).strip().replace("\n", " ")
+            except Exception:
+                txt = ""
+            log_callback(f"{prefix}   - {txt!r}")
+    except Exception as e:
+        log_callback(f"{prefix} Could not list visible menu items: {e}")
+
+
+async def _find_view_form_168(page: Page, log_callback, timeout_ms: int = 30000) -> Locator:
+    """Find the 'View Form 168' e-File menu item, retrying the full
+    re-hover / re-open cycle (like `_click_efile_168` and
+    `hover_to_income_tax_returns`) and trying tag/label-tolerant matchers.
+    On final failure, saves diagnostics + logs what's actually visible."""
+    attempts = 4
+    deadline = time.monotonic() + timeout_ms / 1000.0
+    last_err: Exception | None = None
+    for attempt in range(attempts):
+        returns = page.locator("//*[text()='Income Tax Returns']").first
+        try:
+            await returns.hover()  # (re-)trigger the nested CDK submenu
+        except Exception:
+            pass
+        await asyncio.sleep(1.0 if attempt == 0 else 1.5)
+        window = max(1.0, min(8.0, deadline - time.monotonic()))
+        try:
+            return await _wait_first_visible(_view_form168_candidates(page), window * 1000)
+        except Exception as e:
+            last_err = e
+        if attempt == attempts - 1:
+            break
+        log_callback(f"[168] View Form 168 not ready (attempt {attempt + 1}/{attempts}) — "
+                     f"reopening e-File...")
+        try:
+            await page.keyboard.press("Escape")
+            await asyncio.sleep(1)
+        except Exception:
+            pass
+        try:
+            await _click_efile_168(page, log_callback)
+            await asyncio.sleep(1.0)
+        except Exception:
+            pass
+        try:
+            await page.locator("//*[text()='Income Tax Returns']").first.wait_for(
+                state="visible", timeout=10000)
+        except Exception:
+            pass
+    await _log_visible_menu_items(page, log_callback)
+    await capture_failure(page, log_callback, "168_view_form168_menu_failed")
+    raise last_err or TimeoutError("Timeout — View Form 168 menu item not found")
 
 
 async def _enable_flutter_semantics(page: Page, log_callback):
@@ -288,8 +397,9 @@ async def _navigate_to_traces_2_0(page: Page, log_callback) -> Page:
 
     log_callback("[168] Clicking View Form 168 — waiting for TRACES 2.0 to load...")
     await update_browser_status(page, "168: Opening TRACES 2.0 portal...")
-    view_168 = page.locator("button.mat-mdc-menu-item", has_text="View Form 168, Income Tax Act 2025").first
-    await view_168.wait_for(state="visible", timeout=30000)
+    # Tag/label-tolerant matching + retry + diagnostics (issue #57): the exact
+    # `button.mat-mdc-menu-item` + full-label match timed out on live portal.
+    view_168 = await _find_view_form_168(page, log_callback, timeout_ms=30000)
 
     try:
         async with page.context.expect_page(timeout=40000) as new_page_info:
