@@ -203,3 +203,35 @@ def test_a_single_month_fetches_each_ledger_once():
     assert len(plan) == 1
     assert plan[0]["start"] == date(2026, 10, 1)
     assert plan[0]["until"] == date(2026, 10, 31)
+
+
+def test_selection_helpers_and_summary(qapp, tmp_path):
+    page = _page(qapp, tmp_path)
+    try:
+        page._set_all_checked(True)
+        assert len(page._selected_codes()) == page._table.rowCount()
+        assert "selected" in page._summary.text()
+        page._set_all_checked(False)
+        assert page._selected_codes() == []
+
+        # Filed-only leaves ledgers ticked but unticked unfiled returns.
+        page._select_filed_only()
+        codes = page._selected_codes()
+        assert "CASH" in codes and "GSTR1" not in codes
+    finally:
+        page.deleteLater()
+
+
+def test_finished_summary_reports_each_state(qapp, tmp_path, monkeypatch):
+    page = _page(qapp, tmp_path)
+    try:
+        monkeypatch.setattr(page, "_refresh_table", lambda: None)
+        page._on_finished([
+            {"report": "GSTR-1", "period": "Oct-2026", "status": "ok"},
+            {"report": "GSTR-2A", "period": "Oct-2026", "status": "pending"},
+            {"report": "GSTR-3B", "period": "Oct-2026", "status": "not_filed"},
+        ])
+        text = page._status.text()
+        assert "1 saved" in text and "1 generating" in text and "1 not filed" in text
+    finally:
+        page.deleteLater()
