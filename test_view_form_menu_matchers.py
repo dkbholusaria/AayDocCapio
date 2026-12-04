@@ -26,16 +26,18 @@ from automation.downloader_26as import (
 
 def test_form168_matchers_ordered_most_specific_first():
     ms = view_form168_matchers()
-    assert len(ms) == 4, ms
+    assert len(ms) == 7, ms
     # first = exact historical label on any Angular Material menu item
     assert ms[0]["selector"] == ".mat-mdc-menu-item"
     assert ms[0]["has_text"] == VIEW_FORM168_LABEL == "View Form 168, Income Tax Act 2025"
     # NOT restricted to <button> — `a.mat-mdc-menu-item` must also match
     assert not ms[0]["selector"].startswith("button")
-    # last = unscoped XPath fallback with no text filter of its own
-    assert ms[-1]["selector"].startswith("xpath=")
-    assert ms[-1]["has_text"] is None
-    assert "View Form 168" in ms[-1]["selector"]
+    # 'View Form 168' XPath fallback with no text filter of its own
+    assert any(m["selector"].startswith("xpath=") and m["has_text"] is None
+               and "View Form 168" in m["selector"] for m in ms)
+    # Annual-Tax-Statement fallback: 'View ATS (TDS/TCS) from TY 2026-27'
+    assert any(m["selector"] == ".mat-mdc-menu-item" and m["has_text"] == "from TY"
+               for m in ms)
 
 
 def test_form168_label_matcher_is_substring_and_case_insensitive():
@@ -58,6 +60,15 @@ def test_form168_regex_matchers_tolerate_label_drift():
     assert form_re.search("Form 168")                            # no 'View'
     assert form_re.search("View Form 168, Income Tax Act 2025")
     assert not form_re.search("Form 26AS")
+
+
+def test_form168_ats_fallback_matches_annual_tax_statement():
+    ms = view_form168_matchers()
+    ats_re = next(m["has_text"] for m in ms
+                  if isinstance(m["has_text"], re.Pattern) and "ats" in m["has_text"].pattern)
+    assert ats_re.search("View ATS (TDS/TCS) from TY 2026-27")
+    assert ats_re.search("View ATS (TDS/TCS) From TY 2026-27")
+    assert not ats_re.search("View ATS (TDS/TCS) up to AY 2026-27")
 
 
 def test_form26as_matchers_ordered_most_specific_first():

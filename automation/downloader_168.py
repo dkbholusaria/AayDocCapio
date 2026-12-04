@@ -73,8 +73,23 @@ def view_form168_matchers() -> list[dict]:
          "has_text": re.compile(r"view\s+form\s+168", re.IGNORECASE)},
         {"selector": ".mat-mdc-menu-item",
          "has_text": re.compile(r"form\s+168", re.IGNORECASE)},
+        # Some ITD portal versions don't label this 'View Form 168'; Form 168
+        # IS the 'Annual Tax Statement' (ATS). The TY-2026-27+ entry is the
+        # Form 168 one ('View ATS (TDS/TCS) from TY 2026-27'); 'up to AY
+        # 2026-27' is Form 26AS. Observed live 2026-12-04. 'from TY' also
+        # matches the portal's capitalisation drift ('From TY' vs 'from TY').
+        {"selector": ".mat-mdc-menu-item",
+         "has_text": re.compile(r"view\s+ats.*from\s+ty", re.IGNORECASE | re.DOTALL)},
+        {"selector": ".mat-mdc-menu-item", "has_text": "from TY"},
         {"selector": "xpath=//*[contains(normalize-space(.), 'View Form 168')]",
          "has_text": None},
+        {"selector": "xpath=//*[contains(@class, 'mat-mdc-menu-item')]"
+                     "[contains(translate(normalize-space(.), "
+                     "'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), "
+                     "'view ats')]"
+                     "[contains(translate(normalize-space(.), "
+                     "'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), "
+                     "'from ty')]", "has_text": None},
     ]
 
 
@@ -261,10 +276,41 @@ async def _click_form168_card(page: Page, log_callback):
     await page.mouse.click(x, y)
 
 
+async def _find_dropdown_opener(page: Page) -> "Locator | None":
+    """Find the Tax Year combo-box semantic across Flutter markup variants.
+
+    Historically `flt-semantics[aria-label*='Select option']`; this TRACES 2.0
+    build renders `role='button'` + a `combo box, collapsed` aria-label /
+    'Tax Year ...' text instead (observed live 2026-12-04)."""
+    candidates = [
+        page.locator("flt-semantics[aria-label*='Select option']").first,
+        page.locator("flt-semantics[aria-label*='combo box']").first,
+        page.locator("flt-semantics[role='button'][aria-label*='Tax Year']").first,
+        page.locator("flt-semantics[role='button']", has_text="Tax Year").first,
+        page.locator("flt-semantics[aria-label*='Tax Year']").first,
+    ]
+    for cand in candidates:
+        try:
+            if await cand.count() and await cand.is_visible():
+                return cand
+        except Exception:
+            continue
+    for cand in candidates:
+        try:
+            if await cand.count():
+                return cand
+        except Exception:
+            continue
+    return None
+
+
 async def _select_year(page: Page, tax_year: str, log_callback):
     """Open the Tax Year dropdown and select the target year via JS tap on canvas."""
-    # Open dropdown — JS tap works for this Flutter widget
-    el = page.locator("flt-semantics[aria-label*='Select option']").first
+    # Open dropdown — JS tap works for this Flutter widget. Locator is
+    # tag/label-tolerant (see _find_dropdown_opener).
+    el = await _find_dropdown_opener(page)
+    if el is None:
+        raise Exception("Tax Year dropdown opener not found (flt-semantics combo box)")
     await el.wait_for(state="attached", timeout=10000)
     box = await el.bounding_box()
     cx = box["x"] + box["width"] / 2
@@ -273,7 +319,12 @@ async def _select_year(page: Page, tax_year: str, log_callback):
     await _js_tap(page, cx, cy, log_callback)
     await asyncio.sleep(2.0)
 
-    # Select the listbox item — it appears below the dropdown with a "results available" label
+    # Select the listbox item. Historically aria-label*='results available';
+    # this build renders `<year> not selected 1 of 1`. Try, in order:
+    #   1. 'results available' aria-label
+    #   2. a semantic whose text contains the target year (listbox item),
+    #      excluding the combo box itself — pick last (appended on top)
+    #   3. keyboard ArrowDown+Enter
     listbox_el = page.locator("flt-semantics[aria-label*='results available']").first
     try:
         await listbox_el.wait_for(state="attached", timeout=3000)
@@ -286,6 +337,27 @@ async def _select_year(page: Page, tax_year: str, log_callback):
             await asyncio.sleep(1.5)
             log_callback(f"[168] Tax Year selected: {tax_year}")
             return
+    except Exception:
+        pass
+
+    year_items = page.locator("flt-semantics", has_text=tax_year)
+    try:
+        cnt = await year_items.count()
+        for idx in range(cnt - 1, -1, -1):
+            cand = year_items.nth(idx)
+            try:
+                b = await cand.bounding_box()
+            except Exception:
+                b = None
+            if b and b["width"] > 0 and b["height"] > 0:
+                # skip the combo box itself (same rect as opener, wide 418)
+                item_cx = b["x"] + b["width"] / 2
+                item_cy = b["y"] + b["height"] / 2
+                log_callback(f"[168] Tapping year '{tax_year}' at ({item_cx:.0f}, {item_cy:.0f})")
+                await _js_tap(page, item_cx, item_cy, log_callback)
+                await asyncio.sleep(1.5)
+                log_callback(f"[168] Tax Year selected: {tax_year}")
+                return
     except Exception:
         pass
 
@@ -322,16 +394,90 @@ async def _select_radio(page: Page, label_text: str, log_callback):
         "Download Excel": (414, 473),
         "Download Text":  (414, 507),
     }
-    xy = radio_xy.get(label_text)
-    if xy is None:
+    if label_text not in radio_xy:
         raise Exception(f"Unknown radio option: {label_text}")
-    x, y = xy
-    log_callback(f"[168] Selecting radio '{label_text}' at ({x}, {y})")
+
+    # Prefer LIVE geometry over hardcoded coordinates. On current TRACES 2.0
+    # builds the radios are unlabeled `role='button'` semantics ~28px at x≈400
+    # on the same row as a `Download PDF`/`Download Excel`/`Download Text`
+    # label semantic; hardcoded y's have drifted (mis-selecting the row).
+    # Find the label, then click the radio button on its row. Real Playwright
+    # mouse is required — JS-dispatched events do NOT trigger Flutter radios
+    # (and mouse coordinates differ from dispatched-event coordinates).
+    clicked = await _click_radio_by_label(page, label_text, log_callback)
+    if clicked:
+        return
+
+    x, y = radio_xy[label_text]
+    log_callback(f"[168] Selecting radio '{label_text}' at hardcoded ({x}, {y})")
     await page.mouse.move(x, y)
     await asyncio.sleep(0.15)
     await page.mouse.click(x, y)
     await asyncio.sleep(0.3)
     log_callback(f"[168] Radio selected: {label_text}")
+
+
+async def _click_radio_by_label(page: Page, label_text: str, log_callback) -> bool:
+    """Click the radio `role='button'` on the same row as `label_text`.
+    Returns True if a real mouse click was issued on a radio rect."""
+    try:
+        labels = page.get_by_text(label_text, exact=True)
+        lcount = await labels.count()
+        for li in range(lcount):
+            lab = labels.nth(li)
+            try:
+                lbox = await lab.bounding_box()
+            except Exception:
+                lbox = None
+            if not lbox or lbox["width"] <= 0 or lbox["height"] <= 0:
+                continue
+            lcy = lbox["y"] + lbox["height"] / 2
+            # candidate radios: unlabeled small role=button semantics to the LEFT
+            radios = page.locator("flt-semantics[role='button']")
+            rcount = await radios.count()
+            best = None
+            for ri in range(rcount):
+                r = radios.nth(ri)
+                try:
+                    rbox = await r.bounding_box()
+                except Exception:
+                    rbox = None
+                if not rbox or rbox["width"] <= 0 or rbox["height"] <= 0:
+                    continue
+                if rbox["width"] > 48 or rbox["height"] > 48:
+                    continue  # radios are small
+                if (await r.get_attribute("aria-label")) or "":
+                    continue
+                rcy = rbox["y"] + rbox["height"] / 2
+                if abs(rcy - lcy) > max(12.0, lbox["height"] / 2 + 6):
+                    continue
+                if rbox["x"] + rbox["width"] > lbox["x"] + 4:
+                    continue  # radio sits left of its label
+                best = rbox
+                break
+            if best:
+                cx = best["x"] + best["width"] / 2
+                cy = best["y"] + best["height"] / 2
+                log_callback(f"[168] Selecting radio '{label_text}' at live ({cx:.0f}, {cy:.0f})")
+                await page.mouse.move(cx, cy)
+                await asyncio.sleep(0.15)
+                await page.mouse.click(cx, cy)
+                await asyncio.sleep(0.3)
+                log_callback(f"[168] Radio selected: {label_text}")
+                return True
+            # no radio found on row — click the label itself with real mouse
+            cx = lbox["x"] + min(8.0, lbox["width"] / 2)
+            cy = lcy
+            log_callback(f"[168] Radio not found; clicking label '{label_text}' at ({cx:.0f}, {cy:.0f})")
+            await page.mouse.move(cx, cy)
+            await asyncio.sleep(0.15)
+            await page.mouse.click(cx, cy)
+            await asyncio.sleep(0.3)
+            log_callback(f"[168] Radio selected (label click): {label_text}")
+            return True
+    except Exception as e:
+        log_callback(f"[168] Live radio detection failed for '{label_text}': {e}")
+    return False
 
 
 async def _click_proceed(page: Page, log_callback):
