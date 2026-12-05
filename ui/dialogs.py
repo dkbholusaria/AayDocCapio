@@ -7207,8 +7207,11 @@ class EAutoFetchSettingsDialog(QDialog):
         self.chk_fetch_itat.setChecked(self._cfg.get("fetch_itat", True))
         self.chk_fetch_gstat = QCheckBox("GSTAT next hearing dates")
         self.chk_fetch_gstat.setChecked(self._cfg.get("fetch_gstat", True))
+        self.chk_fetch_cestat = QCheckBox("CESTAT next hearing dates")
+        self.chk_fetch_cestat.setChecked(self._cfg.get("fetch_cestat", True))
         for _cb in (self.chk_fetch_it, self.chk_fetch_gst,
-                    self.chk_fetch_itat, self.chk_fetch_gstat):
+                    self.chk_fetch_itat, self.chk_fetch_gstat,
+                    self.chk_fetch_cestat):
             _cb.toggled.connect(self._update_estimate)
             layout.addWidget(_cb)
 
@@ -7312,6 +7315,7 @@ class EAutoFetchSettingsDialog(QDialog):
             "fetch_gst": self.chk_fetch_gst.isChecked(),
             "fetch_itat": self.chk_fetch_itat.isChecked(),
             "fetch_gstat": self.chk_fetch_gstat.isChecked(),
+            "fetch_cestat": self.chk_fetch_cestat.isChecked(),
             "last_run_finished": self._cfg.get("last_run_finished", ""),
             "last_run_summary": self._cfg.get("last_run_summary", {}),
             "next_run_at": self._cfg.get("next_run_at", ""),
@@ -7326,9 +7330,11 @@ class EAutoFetchSettingsDialog(QDialog):
         cfg = self._draft_config()
         total = len(in_scope(self.clients, cfg))
         if total == 0:
-            if cfg.get("fetch_itat") or cfg.get("fetch_gstat"):
+            if (cfg.get("fetch_itat") or cfg.get("fetch_gstat")
+                    or cfg.get("fetch_cestat")):
                 self.lbl_estimate.setText(
-                    "No clients in this scope — saved ITAT/GSTAT cases will still refresh.")
+                    "No clients in this scope — saved ITAT/GSTAT/CESTAT cases "
+                    "will still refresh.")
             else:
                 self.lbl_estimate.setText("No clients in this scope.")
             return

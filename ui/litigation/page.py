@@ -1,8 +1,8 @@
 """ui/litigation/page.py — F-26 Litigation hub page shell.
 
-Composes five views over a tab row (Dashboard · Calendar · Matters · ITAT ·
-GSTAT) and owns the shared data pipeline: adapter scan -> store overrides ->
-views. Every
+Composes six views over a tab row (Dashboard · Calendar · Matters · ITAT ·
+GSTAT · CESTAT) and owns the shared data pipeline: adapter scan -> store
+overrides -> views. Every
 action performed in a sub-view calls back here to persist through the store and
 re-scan, then emits ``dataChanged`` so the host window can refresh the source
 module view (Income Tax e-Proceedings) too.
@@ -28,8 +28,9 @@ from ui.litigation.calendar_view import LitigationCalendar
 from ui.litigation.matters import LitigationMatters
 from ui.litigation.itat_view import ITATCasesView
 from ui.litigation.gstat_view import GSTATCasesView
+from ui.litigation.cestat_view import CESTATCasesView
 
-_TABS = ("Dashboard", "Calendar", "Matters", "ITAT", "GSTAT")
+_TABS = ("Dashboard", "Calendar", "Matters", "ITAT", "GSTAT", "CESTAT")
 
 
 class LitigationPage(QWidget):
@@ -80,6 +81,7 @@ class LitigationPage(QWidget):
         self._matters.set_data(self._cases)
         self._itat.reload()
         self._gstat.reload()
+        self._cestat.reload()
         self.refresh_calendar_status()
         self._maybe_auto_sync()
         # Keep the dashboard's link dialog options in sync with the store.
@@ -348,12 +350,14 @@ class LitigationPage(QWidget):
         self._matters = LitigationMatters(self._store, handlers)
         self._itat = ITATCasesView(self._store, handlers)
         self._gstat = GSTATCasesView(self._store, handlers)
+        self._cestat = CESTATCasesView(self._store, handlers)
 
         self._stack.addWidget(self._dashboard)
         self._stack.addWidget(self._calendar)
         self._stack.addWidget(self._matters)
         self._stack.addWidget(self._itat)
         self._stack.addWidget(self._gstat)
+        self._stack.addWidget(self._cestat)
         self._switch(0)
 
     @staticmethod
@@ -436,6 +440,7 @@ class LitigationPage(QWidget):
         self._matters.repaint_theme(t)
         self._itat.repaint_theme(t)
         self._gstat.repaint_theme(t)
+        self._cestat.repaint_theme(t)
 
 
 class _SyncBridge(QObject):
