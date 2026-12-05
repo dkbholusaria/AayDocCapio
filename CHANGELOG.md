@@ -142,7 +142,15 @@ To force a fresh copy of a document, delete that file from the client folder and
 - **Calendar sync problems only disable the calendar line** in Settings instead of aborting the Settings page; the reason goes to the Activity Log
 - **Windows gets the same message in a dialog**, and Linux/macOS get it on the terminal, so a missing package is never silent
 
+#### 26AS conversion and User Manual work on Python 3.10/3.11 (#56)
+- **Two source files no longer use a backslash inside an f-string expression** — that syntax only became legal in Python 3.12, so Python 3.10/3.11 raised `SyntaxError: f-string expression part cannot include a backslash`
+- **Tools → Convert 26AS TXT → Excel + HTML now runs** on those versions instead of silently doing nothing
+- **Help → User Manual now opens** on those versions instead of failing at the import
+
 #### "Add ITAT Case" opens the form again
+- **Fixed the button doing nothing** — pressing **Add ITAT Case** on the Litigation hub's ITAT tab failed before the form could appear, because the Save/Cancel row used a part of the window toolkit that the screen's file never loaded; it is now loaded
+- **Saving works end to end** — the form opens with Bench, Appeal Type, Appeal Number and Year, Save adds the case to the list straight away, and Cancel closes without adding anything
+- **A guard test now catches this whole class of bug** — `tests/test_itat_add_case.py` fails the build if any screen uses a toolkit widget it has not loaded, and also opens the Add dialog and saves through it, so a silent button cannot slip back in
 
 #### e-Proceedings keeps going when one order popup stays open (#135)
 - **Fixed a sync stopping with "could not open" and downloading nothing** after a closed proceeding's **Download Closure Order** popup failed to show its Download button: that popup's backdrop stayed over the list and blocked the next proceeding's button, so the run gave up on the whole client

@@ -741,7 +741,7 @@ def _user_manual_page_html(img_uris: dict) -> str:
               '<strong>Latest filing only</strong> — downloads whichever filing was filed most recently by date, regardless '
               'of its type (Original, Revised, etc.).'
             ])
-            + tip_box("The logic is type-agnostic — \"latest\" always means most recent by filing date, so it correctly picks up a later Rectification or Updated return even if an earlier Revised return was filed in between.")
+            + tip_box('The logic is type-agnostic — "latest" always means most recent by filing date, so it correctly picks up a later Rectification or Updated return even if an earlier Revised return was filed in between.')
           )}
         </div>
 
