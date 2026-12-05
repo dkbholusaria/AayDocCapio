@@ -5325,7 +5325,8 @@ class AayDocCapioApp(QMainWindow):
             except ValueError:
                 pass
         tribunal = [name for name, key in (("ITAT", "fetch_itat"),
-                                          ("GSTAT", "fetch_gstat"))
+                                          ("GSTAT", "fetch_gstat"),
+                                          ("CESTAT", "fetch_cestat"))
                     if cfg.get(key, True)]
         if tribunal:
             parts.append("Tribunal dates: " + ", ".join(tribunal))
@@ -7065,9 +7066,10 @@ class AayDocCapioApp(QMainWindow):
                     pass
 
     async def _eproc_auto_fetch_litigation(self, cfg):
-        """Refresh next-hearing dates for saved ITAT and GSTAT cases."""
+        """Refresh next-hearing dates for saved ITAT, GSTAT and CESTAT cases."""
         from automation.gstat_case_status import fetch_gstat_case_status
         from automation.itat_case_status import fetch_itat_case_status
+        from automation.cestat_case_status import fetch_cestat_case_status
         from automation.eproc_scheduler import apply_litigation_fetch, cooldown_for
         from core.litigation.store import LitigationStore
 
@@ -7094,6 +7096,8 @@ class AayDocCapioApp(QMainWindow):
                     result = await fetch_itat_case_status(log=self.log, **item["params"])
                 elif module == "gstat":
                     result = await fetch_gstat_case_status(log=self.log, **item["params"])
+                elif module == "cestat":
+                    result = await fetch_cestat_case_status(log=self.log, **item["params"])
                 else:
                     continue
             except Exception as exc:
