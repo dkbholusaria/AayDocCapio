@@ -4038,6 +4038,15 @@ class AayDocCapioApp(QMainWindow):
                     page._gstat.reload()
                 except Exception as exc:
                     self.log(f"[Error] Opening GSTAT case {native_id}: {exc}")
+        elif module == "cestat":
+            self._nav_shell.go("litigation")
+            page = getattr(self, "_litigation_page", None)
+            if page is not None:
+                try:
+                    page._switch(5)
+                    page._cestat.reload()
+                except Exception as exc:
+                    self.log(f"[Error] Opening CESTAT case {native_id}: {exc}")
         elif module == "gst":
             # B-40 WS-2: open the GST workspace on the matching record.
             try:
@@ -6921,7 +6930,8 @@ class AayDocCapioApp(QMainWindow):
         self._eproc_auto_counts = {"synced": 0, "failed": 0, "skipped": 0,
                                    "flagged": 0, "timeouts": 0,
                                    "itat_fetched": 0, "itat_failed": 0,
-                                   "gstat_fetched": 0, "gstat_failed": 0}
+                                   "gstat_fetched": 0, "gstat_failed": 0,
+                                   "cestat_fetched": 0, "cestat_failed": 0}
         self._eproc_auto_running = True
         self._eproc_auto_aborted = False
         self._eproc_auto_paused = False
@@ -7067,9 +7077,9 @@ class AayDocCapioApp(QMainWindow):
 
     async def _eproc_auto_fetch_litigation(self, cfg):
         """Refresh next-hearing dates for saved ITAT, GSTAT and CESTAT cases."""
+        from automation.cestat_case_status import fetch_cestat_case_status
         from automation.gstat_case_status import fetch_gstat_case_status
         from automation.itat_case_status import fetch_itat_case_status
-        from automation.cestat_case_status import fetch_cestat_case_status
         from automation.eproc_scheduler import apply_litigation_fetch, cooldown_for
         from core.litigation.store import LitigationStore
 
@@ -7591,10 +7601,11 @@ class AayDocCapioApp(QMainWindow):
         counts = self._eproc_auto_counts
         itat = counts.get("itat_fetched", 0)
         gstat = counts.get("gstat_fetched", 0)
+        cestat = counts.get("cestat_fetched", 0)
         self.log(f"[Auto-Fetch] Finished — {counts.get('synced', 0)} synced, "
                  f"{counts.get('failed', 0)} failed, {counts.get('flagged', 0)} password issue(s), "
                  f"{counts.get('skipped', 0)} skipped, "
-                 f"{itat} ITAT / {gstat} GSTAT date(s) refreshed.")
+                 f"{itat} ITAT / {gstat} GSTAT / {cestat} CESTAT date(s) refreshed.")
         if not was_aborted:
             notify_windows(
                 "AayDocCapio — Auto-Fetch Complete",

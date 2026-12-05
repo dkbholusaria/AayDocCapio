@@ -6,12 +6,14 @@ from core.litigation.adapters.income_tax import IncomeTaxAdapter
 from core.litigation.adapters.gst import GstAdapter
 from core.litigation.adapters.itat import ITATAdapter
 from core.litigation.adapters.gstat import GSTATAdapter
+from core.litigation.adapters.cestat import CESTATAdapter
 
 ADAPTERS = [
     IncomeTaxAdapter(),
     GstAdapter(),
     ITATAdapter(),
     GSTATAdapter(),
+    CESTATAdapter(),
 ]
 
 _BY_KEY = {adapter.key: adapter for adapter in ADAPTERS}

@@ -477,13 +477,14 @@ def format_countdown(seconds: int) -> str:
 
 
 def litigation_fetch_enabled(cfg: dict | None) -> bool:
-    """True when either tribunal next-hearing feed is enabled."""
+    """True when any tribunal next-hearing feed is enabled."""
     config = normalise_config(cfg)
-    return bool(config["fetch_itat"] or config["fetch_gstat"] or config["fetch_cestat"])
+    return bool(config["fetch_itat"] or config["fetch_gstat"]
+                or config["fetch_cestat"])
 
 
 def litigation_cases(store, cfg: dict | None) -> list[dict]:
-    """Stored ITAT/GSTAT cases that need a scheduled next-hearing refresh.
+    """Stored ITAT/GSTAT/CESTAT cases that need a scheduled next-hearing refresh.
 
     These cases are not client-credential based, so they are queued separately
     from the Income Tax/GST client queue. Entries are
@@ -541,23 +542,30 @@ def litigation_cases(store, cfg: dict | None) -> list[dict]:
                 },
             })
     if config["fetch_cestat"]:
-        from automation.cestat_case_status import fetch_cestat_case_status
-        # Yield a stub CESTAT row so the UI shows a pending item
-        out.append({
-            "module": "cestat",
-            "id": "stub",
-            "label": "CESTAT — next hearing",
-            "params": {
-                "bench": "209",
-                "case_type": "1",
-                "search_value": "",
-                "year": "",
-                "max_attempts": 3,
-                "pace_ms": 3000,
-                "wall_limit_s": 60,
-                "headless": True,
-            },
-        })
+        for row in store.cestat_cases():
+            if not isinstance(row, dict) or not row.get("id"):
+                continue
+            number = str(row.get("number") or "").strip()
+            year = str(row.get("year") or "").strip()
+            if not number or not year:
+                continue
+            search_by = row.get("search_by") or "dno"
+            out.append({
+                "module": "cestat",
+                "id": str(row["id"]),
+                "label": str(row.get("case_no") or number),
+                "params": {
+                    "bench": row.get("bench") or "",
+                    "search_by": search_by,
+                    "number": number,
+                    "year": year,
+                    "case_type": row.get("case_type") if search_by == "cno" else None,
+                    "max_attempts": 6,
+                    "pace_ms": 3500,
+                    "wall_limit_s": 240,
+                    "headless": True,
+                },
+            })
     return out
 
 
@@ -602,4 +610,33 @@ def apply_litigation_fetch(store, module: str, case_id: str, result: dict) -> bo
             fields = {"case_status": "No record found", "next_hearing": "",
                       "last_fetched": stamp}
         return bool(store.update_gstat_case(case_id, **fields))
+    if module == "cestat":
+        if rows:
+            row = rows[0]
+            status = str(row.get("case_status") or row.get("status") or "").strip()
+            fields = {
+                "name": str(row.get("name") or row.get("petitioner") or "").strip(),
+                "respondent": str(row.get("respondent") or "").strip(),
+                "bench": str(row.get("bench") or "").strip(),
+                "bench_type": str(row.get("bench_type") or "").strip(),
+                "case_status": status,
+                "diary_no": str(row.get("diary_no") or "").strip(),
+                "case_no": str(row.get("case_no") or "").strip(),
+                "case_year": str(row.get("case_year") or "").strip(),
+                "filed_on": str(row.get("filed_on") or "").strip(),
+                "impugned_type": str(row.get("impugned_type") or "").strip(),
+                "impugned_no": str(row.get("impugned_no") or "").strip(),
+                "impugned_date": str(row.get("impugned_date") or "").strip(),
+                "petitioner_advocate": str(row.get("petitioner_advocate") or "").strip(),
+                "respondent_advocate": str(row.get("respondent_advocate") or "").strip(),
+                "next_hearing": str(row.get("next_hearing") or "").strip(),
+                "proceedings": list(row.get("proceedings") or []),
+                "details_url": row.get("details_url") or "",
+                "last_fetched": stamp,
+                "last_fetch_result": {"reason": result.get("reason", ""), "row": row},
+            }
+        else:
+            fields = {"case_status": "No record found", "next_hearing": "",
+                      "last_fetched": stamp}
+        return bool(store.update_cestat_case(case_id, **fields))
     return False
