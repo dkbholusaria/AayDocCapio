@@ -45,6 +45,8 @@ and Dark Navy themes.
 | `app.py` | B-101: Live Logs colours moved to theme-invariant `log_*` tokens; no raw hex literals remain outside comments/HTML entities |
 | `ui/dialogs.py` | B-101: only documented SMTP provider brand colours remain as literals, with a regression test guarding against unexplained hex |
 | `themes.py` | B-101: added shared `log_panel`, `log_header`, `log_*` severity and button tokens |
+| `themes.py` | B-101: added the fourth semantic status token, `info` / `info_bg`, in both themes, with a WCAG AA contrast check. The issue asked for all four (`success`/`error`/`warning`/`info`); only three had landed. `log_info` remains the theme-invariant colour for the dark Live Logs panel and does not replace the semantic token. |
+| `.github/workflows/ci.yml` | B-101: `test_theme_contrast.py` and `test_no_real_identifiers.py` now run on every push and pull request. No workflow ran `pytest` before, so the hardcoded-colour guard added by this fix was only enforced on a developer's machine. |
 | `resources/check_white.png` | Added a white check mark so selected checkboxes do not rely on colour alone |
 
 ## Light/Dark verification matrix
