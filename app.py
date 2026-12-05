@@ -5610,9 +5610,10 @@ class AayDocCapioApp(QMainWindow):
 
         try:
             with open(writable, "r", encoding="utf-8") as f:
-                user_entries = json.load(f)
+                loaded = json.load(f)
+            user_entries = [e for e in loaded if isinstance(e, dict)] if isinstance(loaded, list) else []
             known = {e.get("label") for e in user_entries}
-            missing = [e for e in bundled_entries if e.get("label") not in known]
+            missing = [e for e in bundled_entries if isinstance(e, dict) and e.get("label") not in known]
             if missing:
                 user_entries.extend(missing)
                 with open(writable, "w", encoding="utf-8") as f:
@@ -5628,13 +5629,35 @@ class AayDocCapioApp(QMainWindow):
         path = self._ay_json_path()
         try:
             with open(path, "r", encoding="utf-8") as f:
-                entries = json.load(f)
+                loaded = json.load(f)
+            entries = []
+            for entry in loaded if isinstance(loaded, list) else []:
+                if not isinstance(entry, dict):
+                    continue
+                label = entry.get("label")
+                if not isinstance(label, str) or not label.strip():
+                    # Recover a missing label from the year it describes;
+                    # drop entries that do not even carry a year.
+                    year = entry.get("year")
+                    if not isinstance(year, dict):
+                        continue
+                    value = year.get("AY") or year.get("TY") or year.get("FY") or ""
+                    kind = "TY" if year.get("TY") else ("AY" if year.get("AY") else "FY")
+                    if not value:
+                        continue
+                    label = f"{kind} {value}"
+                    if kind != "FY" and year.get("FY"):
+                        label += f" (FY {year['FY']})"
+                    entry = {**entry, "label": label}
+                if not isinstance(entry.get("year"), dict):
+                    entry = {**entry, "year": {}}
+                entries.append(entry)
             # Sort: disabled (future TY) first, then descending by year
             def _sort_key(e):
                 y = e.get("year", {})
                 label_year = (y.get("AY") or y.get("TY") or y.get("FY") or "0000-00")
                 try:
-                    return (0 if not e.get("enabled", True) else 1, -int(label_year[:4]))
+                    return (0 if not e.get("enabled", True) else 1, -int(str(label_year)[:4]))
                 except ValueError:
                     return (1, 0)
             return sorted(entries, key=_sort_key)

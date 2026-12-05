@@ -4,6 +4,8 @@ import sys
 import csv
 import json
 import uuid
+import shutil
+import tempfile
 import datetime
 from base64 import urlsafe_b64encode
 from cryptography.fernet import Fernet
@@ -171,10 +173,19 @@ class VaultManager:
         else:
             data = self._get_raw()
             updated = False
-            if "assessees" not in data:
+            assessees = data.get("assessees")
+            if not isinstance(assessees, list):
                 data["assessees"] = []
                 updated = True
-            if "settings" not in data:
+            else:
+                # A hand-edited/partially restored vault can contain a null or
+                # a string where a client object belongs. Keep the valid
+                # clients and never let one bad entry abort startup.
+                clean = [entry for entry in assessees if isinstance(entry, dict)]
+                if len(clean) != len(assessees):
+                    data["assessees"] = clean
+                    updated = True
+            if not isinstance(data.get("settings"), dict):
                 data["settings"] = {}
                 updated = True
 
@@ -184,7 +195,7 @@ class VaultManager:
                     entry["id"] = str(uuid.uuid4())
                     updated = True
                 if "pan" in entry:
-                    entry["pan"] = entry["pan"].strip().upper()
+                    entry["pan"] = str(entry.get("pan") or "").strip().upper()
                 if "id_type" not in entry:
                     entry["id_type"] = identify_type(entry.get("pan", ""))
                     updated = True
@@ -204,13 +215,45 @@ class VaultManager:
     def _get_raw(self):
         try:
             with open(self.vault_file, 'r', encoding='utf-8') as f:
-                return json.load(f)
-        except Exception:
+                data = json.load(f)
+        except FileNotFoundError:
             return {"assessees": [], "settings": {}}
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+            self._preserve_corrupt_vault()
+            return {"assessees": [], "settings": {}}
+        if not isinstance(data, dict):
+            self._preserve_corrupt_vault()
+            return {"assessees": [], "settings": {}}
+        return data
+
+    def _preserve_corrupt_vault(self):
+        """Keep an unreadable vault beside the app instead of overwriting it."""
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        target = f"{self.vault_file}.corrupt-{stamp}"
+        try:
+            os.replace(self.vault_file, target)
+        except OSError:
+            try:
+                shutil.copy2(self.vault_file, target)
+            except OSError:
+                pass
 
     def _save_raw(self, data):
-        with open(self.vault_file, 'w', encoding='utf-8') as f:
-            json.dump(data, f, indent=4)
+        """Write the vault atomically, so a crash cannot leave half a file."""
+        directory = os.path.dirname(os.path.abspath(self.vault_file)) or "."
+        os.makedirs(directory, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".tax_vault-", suffix=".tmp", dir=directory)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=4)
+            os.replace(tmp_name, self.vault_file)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
 
     def encrypt_password(self, password: str) -> str:
         if not password:

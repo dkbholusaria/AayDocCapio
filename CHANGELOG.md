@@ -130,6 +130,12 @@ To force a fresh copy of a document, delete that file from the client folder and
 
 ### Bug Fixes
 
+#### A damaged data file no longer stops the app from opening (#62)
+- **A vault entry that is not a client object is skipped**, so one bad `null` or string in `tax_vault.json` no longer aborts startup
+- **A missing `label` in `assessment_years.json` is rebuilt from its year**, and entries that cannot be repaired are skipped instead of crashing the Settings bar or Manage Years dialog
+- **An unreadable vault is preserved** as `tax_vault.json.corrupt-YYYYMMDD-HHMMSS` instead of later being overwritten with an empty one
+- **The vault is written atomically**, so an interrupted save cannot leave a half-written file
+
 #### "Add ITAT Case" opens the form again
 - **Fixed the button doing nothing** — pressing **Add ITAT Case** on the Litigation hub's ITAT tab failed before the form could appear, because the Save/Cancel row used a part of the window toolkit that the screen's file never loaded; it is now loaded
 - **Saving works end to end** — the form opens with Bench, Appeal Type, Appeal Number and Year, Save adds the case to the list straight away, and Cancel closes without adding anything

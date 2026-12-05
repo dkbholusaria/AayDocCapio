@@ -49,7 +49,13 @@ class ManageYearsDialog(QDialog):
 
         try:
             with open(json_path, "r", encoding="utf-8") as f:
-                entries = json.load(f)
+                loaded = json.load(f)
+            entries = [
+                entry for entry in loaded
+                if isinstance(entry, dict)
+                and isinstance(entry.get("label"), str)
+                and entry["label"].strip()
+            ] if isinstance(loaded, list) else []
         except Exception:
             entries = []
 
@@ -192,10 +198,12 @@ class ManageYearsDialog(QDialog):
     def _save(self):
         final = [{**e, "enabled": cb.isChecked()} for e, cb in self._checkboxes]
         def _sort_key(e):
-            y = e.get("year", {})
+            y = e.get("year")
+            if not isinstance(y, dict):
+                y = {}
             label_year = y.get("AY") or y.get("TY") or y.get("FY") or "0000-00"
             try:
-                return (0 if not e.get("enabled", True) else 1, -int(label_year[:4]))
+                return (0 if not e.get("enabled", True) else 1, -int(str(label_year)[:4]))
             except ValueError:
                 return (1, 0)
         final.sort(key=_sort_key)
