@@ -832,10 +832,11 @@ def _html_generic_part(pdata: dict) -> str:
     alt = False
     for row in pdata.get("rows", []):
         cells = "".join(f"<td>{row.get(h, '')}</td>" for h in hdrs)
-        rows_html.append(f'<tr{"  class=\"alt\"" if alt else ""}>{cells}</tr>')
+        cls = ' class="alt"' if alt else ""
+        rows_html.append(f'<tr{cls}>{cells}</tr>')
         for det in row.get("_details", []):
             det_cells = "".join(f"<td>{det.get(h, '')}</td>" for h in hdrs)
-            rows_html.append(f'<tr{"  class=\"alt\"" if alt else ""}>{det_cells}</tr>')
+            rows_html.append(f'<tr{cls}>{det_cells}</tr>')
         alt = not alt
     if not rows_html:
         rows_html = [f'<tr class="empty-note"><td colspan="{ncols}">No Transactions Present</td></tr>']

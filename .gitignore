@@ -14,6 +14,7 @@ Documentation/ISSUES_BACKLOG.md
 outputs/
 
 # Failure diagnostics (screenshots/HTML dumps) — may contain session/session data
+AayDocCapio-Backups/
 debug/
 
 # Test data, mockups, sample files — never commit
@@ -31,6 +32,7 @@ __pycache__/
 
 # Build artefacts
 build/
+automation/gst/tools/build/
 dist/
 *.egg-info/
 .eggs/
@@ -63,6 +65,9 @@ checkmark.png
 # Plans subfolders (untracked)
 Plans/
 PlansofThisProject/
+
+# Local test-download output (real client documents — never commit)
+Downloads-demo/
 
 # ICAI CA PRACTO submission drafts (not for version control)
 ICAI_Submission/

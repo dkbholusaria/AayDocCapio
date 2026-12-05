@@ -10,6 +10,7 @@ from PyQt6.QtGui import QColor
 
 from config import _app_dir
 from ui._theme import _t
+from ui.table_sort import attach_item_sorting
 from ui.helpers import _btn, _lbl
 from ui.widgets import StyledComboBox
 from themes import MONO_FONT_NAME as _MONO_FONT
@@ -48,6 +49,23 @@ class LogStore:
         """Return {ay_label: [{ts, status}, ...]} for a PAN."""
         with self._lock:
             return dict(self._load().get(pan.strip().upper(), {}))
+
+    def delete(self, pan: str) -> bool:
+        """Drop every run-history entry for a PAN (B-40 client delete).
+
+        Returns True when something was removed. Safe when the file or the
+        PAN is absent — a delete must never fail because the history is
+        already gone."""
+        pan = (pan or "").strip().upper()
+        if not pan:
+            return False
+        with self._lock:
+            data = self._load()
+            if pan not in data:
+                return False
+            data.pop(pan, None)
+            self._save(data)
+            return True
 
     def _load(self) -> dict:
         try:
@@ -105,7 +123,7 @@ class LogHistoryDialog(QDialog):
             f"QTableWidget{{border:none;background:{t.bg_table};gridline-color:{t.border};"
             f"color:{t.text_primary};font-family:{_MONO_FONT};font-size:11px;outline:none;}}"
             f"QTableWidget::item{{padding:6px 10px;border:none;text-decoration:none;}}"
-            f"QTableWidget::item:selected{{background:{t.accent};color:white;}}"
+            f"QTableWidget::item:selected{{background:{t.accent};color:{t.accent_text};}}"
             f"QHeaderView::section{{background:{t.bg_header};color:{t.text_muted};"
             f"border:none;border-right:1px solid {t.border};"
             f"border-bottom:1px solid {t.border};"
@@ -228,12 +246,18 @@ class LogHistoryDialog(QDialog):
                 status_item.setForeground(QColor("#92400E" if is_light else "#FCD34D"))
             else:
                 status_item.setForeground(QColor(t.text_primary))
+            status_item.setData(Qt.ItemDataRole.UserRole, entry)
             tbl.setItem(row, 1, status_item)
 
         tbl.resizeRowsToContents()
+        attach_item_sorting(tbl, [0, 1])
         tbl.cellDoubleClicked.connect(
             lambda row, _col, _tbl=tbl, _entries=entries, _t=t:
-                _StatusDetailDialog(_tbl, _entries[row], _t).exec()
+                _StatusDetailDialog(
+                    _tbl,
+                    _tbl.item(row, 1).data(Qt.ItemDataRole.UserRole)
+                    if _tbl.item(row, 1) is not None else {},
+                    _t).exec()
             if row < len(_entries) else None
         )
         return tbl

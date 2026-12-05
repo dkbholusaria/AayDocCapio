@@ -1,7 +1,8 @@
-import os, asyncio, re
-from playwright.async_api import Page
+import os, asyncio, re, time
+from playwright.async_api import Page, Locator
 from automation.downloader import update_browser_status
 from automation.diagnostics import capture_failure
+from automation.fs_util import is_present
 from utils import migrate_flat_docs_to_subfolders, migrate_168_subfolder_name
 
 
@@ -50,6 +51,130 @@ async def _click_efile_168(page: Page, log_callback) -> None:
             except Exception:
                 pass
             await asyncio.sleep(5)
+
+
+# Exact label historically shipped on the ITD e-File -> Income Tax Returns
+# submenu. Kept as the first matcher, but NOT required: the live portal has
+# rendered this item as a `button` or an `a`, and its label has drifted
+# (e.g. dropping the ", Income Tax Act 2025" suffix), which used to make
+# `view_168.wait_for(...)` time out with no evidence saved. See issue #57.
+VIEW_FORM168_LABEL = "View Form 168, Income Tax Act 2025"
+
+
+def view_form168_matchers() -> list[dict]:
+    """Ordered (selector, has_text) matchers for the 'View Form 168' e-File
+    menu item, most specific first. `has_text=None` means no text filter.
+    Tag-agnostic (`.mat-mdc-menu-item` covers both `button` and `a`); the
+    final XPath fallback drops the Angular-Material class requirement
+    entirely so a portal markup change can't hide the item."""
+    return [
+        {"selector": ".mat-mdc-menu-item", "has_text": VIEW_FORM168_LABEL},
+        {"selector": ".mat-mdc-menu-item",
+         "has_text": re.compile(r"view\s+form\s+168", re.IGNORECASE)},
+        {"selector": ".mat-mdc-menu-item",
+         "has_text": re.compile(r"form\s+168", re.IGNORECASE)},
+        # Some ITD portal versions don't label this 'View Form 168'; Form 168
+        # IS the 'Annual Tax Statement' (ATS). The TY-2026-27+ entry is the
+        # Form 168 one ('View ATS (TDS/TCS) from TY 2026-27'); 'up to AY
+        # 2026-27' is Form 26AS. Observed live 2026-12-04. 'from TY' also
+        # matches the portal's capitalisation drift ('From TY' vs 'from TY').
+        {"selector": ".mat-mdc-menu-item",
+         "has_text": re.compile(r"view\s+ats.*from\s+ty", re.IGNORECASE | re.DOTALL)},
+        {"selector": ".mat-mdc-menu-item", "has_text": "from TY"},
+        {"selector": "xpath=//*[contains(normalize-space(.), 'View Form 168')]",
+         "has_text": None},
+        {"selector": "xpath=//*[contains(@class, 'mat-mdc-menu-item')]"
+                     "[contains(translate(normalize-space(.), "
+                     "'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), "
+                     "'view ats')]"
+                     "[contains(translate(normalize-space(.), "
+                     "'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), "
+                     "'from ty')]", "has_text": None},
+    ]
+
+
+def _view_form168_candidates(page: Page) -> list[Locator]:
+    return [page.locator(m["selector"], has_text=m["has_text"]).first
+            if m["has_text"] is not None else page.locator(m["selector"]).first
+            for m in view_form168_matchers()]
+
+
+async def _wait_first_visible(candidates: list[Locator], timeout_ms: float) -> Locator:
+    """Poll `candidates` and return the first currently-visible one.
+    Unlike chaining `wait_for` per candidate, the total wait is bounded by
+    `timeout_ms` no matter how many candidates there are."""
+    deadline = time.monotonic() + timeout_ms / 1000.0
+    while True:
+        for cand in candidates:
+            try:
+                if await cand.is_visible():
+                    return cand
+            except Exception:
+                pass
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Timeout {timeout_ms:.0f}ms exceeded: none of "
+                               f"{len(candidates)} candidate(s) became visible")
+        await asyncio.sleep(0.25)
+
+
+async def _log_visible_menu_items(page: Page, log_callback, prefix: str = "[168]") -> None:
+    """Log which menu items are actually on screen — evidence for label drift."""
+    try:
+        items = page.locator(".mat-mdc-menu-item:visible")
+        n = await items.count()
+        log_callback(f"{prefix} {n} visible menu item(s) at failure:")
+        for i in range(min(n, 40)):
+            try:
+                txt = (await items.nth(i).inner_text()).strip().replace("\n", " ")
+            except Exception:
+                txt = ""
+            log_callback(f"{prefix}   - {txt!r}")
+    except Exception as e:
+        log_callback(f"{prefix} Could not list visible menu items: {e}")
+
+
+async def _find_view_form_168(page: Page, log_callback, timeout_ms: int = 30000) -> Locator:
+    """Find the 'View Form 168' e-File menu item, retrying the full
+    re-hover / re-open cycle (like `_click_efile_168` and
+    `hover_to_income_tax_returns`) and trying tag/label-tolerant matchers.
+    On final failure, saves diagnostics + logs what's actually visible."""
+    attempts = 4
+    deadline = time.monotonic() + timeout_ms / 1000.0
+    last_err: Exception | None = None
+    for attempt in range(attempts):
+        returns = page.locator("//*[text()='Income Tax Returns']").first
+        try:
+            await returns.hover()  # (re-)trigger the nested CDK submenu
+        except Exception:
+            pass
+        await asyncio.sleep(1.0 if attempt == 0 else 1.5)
+        window = max(1.0, min(8.0, deadline - time.monotonic()))
+        try:
+            return await _wait_first_visible(_view_form168_candidates(page), window * 1000)
+        except Exception as e:
+            last_err = e
+        if attempt == attempts - 1:
+            break
+        log_callback(f"[168] View Form 168 not ready (attempt {attempt + 1}/{attempts}) — "
+                     f"reopening e-File...")
+        try:
+            await page.keyboard.press("Escape")
+            await asyncio.sleep(1)
+        except Exception:
+            pass
+        try:
+            await _click_efile_168(page, log_callback)
+            await asyncio.sleep(1.0)
+        except Exception:
+            pass
+        try:
+            await page.locator("//*[text()='Income Tax Returns']").first.wait_for(
+                state="visible", timeout=10000)
+        except Exception:
+            pass
+    await _log_visible_menu_items(page, log_callback)
+    await capture_failure(page, log_callback, "168_view_form168_menu_failed")
+    raise last_err or TimeoutError("Timeout — View Form 168 menu item not found")
 
 
 async def _enable_flutter_semantics(page: Page, log_callback):
@@ -151,10 +276,41 @@ async def _click_form168_card(page: Page, log_callback):
     await page.mouse.click(x, y)
 
 
+async def _find_dropdown_opener(page: Page) -> "Locator | None":
+    """Find the Tax Year combo-box semantic across Flutter markup variants.
+
+    Historically `flt-semantics[aria-label*='Select option']`; this TRACES 2.0
+    build renders `role='button'` + a `combo box, collapsed` aria-label /
+    'Tax Year ...' text instead (observed live 2026-12-04)."""
+    candidates = [
+        page.locator("flt-semantics[aria-label*='Select option']").first,
+        page.locator("flt-semantics[aria-label*='combo box']").first,
+        page.locator("flt-semantics[role='button'][aria-label*='Tax Year']").first,
+        page.locator("flt-semantics[role='button']", has_text="Tax Year").first,
+        page.locator("flt-semantics[aria-label*='Tax Year']").first,
+    ]
+    for cand in candidates:
+        try:
+            if await cand.count() and await cand.is_visible():
+                return cand
+        except Exception:
+            continue
+    for cand in candidates:
+        try:
+            if await cand.count():
+                return cand
+        except Exception:
+            continue
+    return None
+
+
 async def _select_year(page: Page, tax_year: str, log_callback):
     """Open the Tax Year dropdown and select the target year via JS tap on canvas."""
-    # Open dropdown — JS tap works for this Flutter widget
-    el = page.locator("flt-semantics[aria-label*='Select option']").first
+    # Open dropdown — JS tap works for this Flutter widget. Locator is
+    # tag/label-tolerant (see _find_dropdown_opener).
+    el = await _find_dropdown_opener(page)
+    if el is None:
+        raise Exception("Tax Year dropdown opener not found (flt-semantics combo box)")
     await el.wait_for(state="attached", timeout=10000)
     box = await el.bounding_box()
     cx = box["x"] + box["width"] / 2
@@ -163,7 +319,12 @@ async def _select_year(page: Page, tax_year: str, log_callback):
     await _js_tap(page, cx, cy, log_callback)
     await asyncio.sleep(2.0)
 
-    # Select the listbox item — it appears below the dropdown with a "results available" label
+    # Select the listbox item. Historically aria-label*='results available';
+    # this build renders `<year> not selected 1 of 1`. Try, in order:
+    #   1. 'results available' aria-label
+    #   2. a semantic whose text contains the target year (listbox item),
+    #      excluding the combo box itself — pick last (appended on top)
+    #   3. keyboard ArrowDown+Enter
     listbox_el = page.locator("flt-semantics[aria-label*='results available']").first
     try:
         await listbox_el.wait_for(state="attached", timeout=3000)
@@ -176,6 +337,27 @@ async def _select_year(page: Page, tax_year: str, log_callback):
             await asyncio.sleep(1.5)
             log_callback(f"[168] Tax Year selected: {tax_year}")
             return
+    except Exception:
+        pass
+
+    year_items = page.locator("flt-semantics", has_text=tax_year)
+    try:
+        cnt = await year_items.count()
+        for idx in range(cnt - 1, -1, -1):
+            cand = year_items.nth(idx)
+            try:
+                b = await cand.bounding_box()
+            except Exception:
+                b = None
+            if b and b["width"] > 0 and b["height"] > 0:
+                # skip the combo box itself (same rect as opener, wide 418)
+                item_cx = b["x"] + b["width"] / 2
+                item_cy = b["y"] + b["height"] / 2
+                log_callback(f"[168] Tapping year '{tax_year}' at ({item_cx:.0f}, {item_cy:.0f})")
+                await _js_tap(page, item_cx, item_cy, log_callback)
+                await asyncio.sleep(1.5)
+                log_callback(f"[168] Tax Year selected: {tax_year}")
+                return
     except Exception:
         pass
 
@@ -212,16 +394,90 @@ async def _select_radio(page: Page, label_text: str, log_callback):
         "Download Excel": (414, 473),
         "Download Text":  (414, 507),
     }
-    xy = radio_xy.get(label_text)
-    if xy is None:
+    if label_text not in radio_xy:
         raise Exception(f"Unknown radio option: {label_text}")
-    x, y = xy
-    log_callback(f"[168] Selecting radio '{label_text}' at ({x}, {y})")
+
+    # Prefer LIVE geometry over hardcoded coordinates. On current TRACES 2.0
+    # builds the radios are unlabeled `role='button'` semantics ~28px at x≈400
+    # on the same row as a `Download PDF`/`Download Excel`/`Download Text`
+    # label semantic; hardcoded y's have drifted (mis-selecting the row).
+    # Find the label, then click the radio button on its row. Real Playwright
+    # mouse is required — JS-dispatched events do NOT trigger Flutter radios
+    # (and mouse coordinates differ from dispatched-event coordinates).
+    clicked = await _click_radio_by_label(page, label_text, log_callback)
+    if clicked:
+        return
+
+    x, y = radio_xy[label_text]
+    log_callback(f"[168] Selecting radio '{label_text}' at hardcoded ({x}, {y})")
     await page.mouse.move(x, y)
     await asyncio.sleep(0.15)
     await page.mouse.click(x, y)
     await asyncio.sleep(0.3)
     log_callback(f"[168] Radio selected: {label_text}")
+
+
+async def _click_radio_by_label(page: Page, label_text: str, log_callback) -> bool:
+    """Click the radio `role='button'` on the same row as `label_text`.
+    Returns True if a real mouse click was issued on a radio rect."""
+    try:
+        labels = page.get_by_text(label_text, exact=True)
+        lcount = await labels.count()
+        for li in range(lcount):
+            lab = labels.nth(li)
+            try:
+                lbox = await lab.bounding_box()
+            except Exception:
+                lbox = None
+            if not lbox or lbox["width"] <= 0 or lbox["height"] <= 0:
+                continue
+            lcy = lbox["y"] + lbox["height"] / 2
+            # candidate radios: unlabeled small role=button semantics to the LEFT
+            radios = page.locator("flt-semantics[role='button']")
+            rcount = await radios.count()
+            best = None
+            for ri in range(rcount):
+                r = radios.nth(ri)
+                try:
+                    rbox = await r.bounding_box()
+                except Exception:
+                    rbox = None
+                if not rbox or rbox["width"] <= 0 or rbox["height"] <= 0:
+                    continue
+                if rbox["width"] > 48 or rbox["height"] > 48:
+                    continue  # radios are small
+                if (await r.get_attribute("aria-label")) or "":
+                    continue
+                rcy = rbox["y"] + rbox["height"] / 2
+                if abs(rcy - lcy) > max(12.0, lbox["height"] / 2 + 6):
+                    continue
+                if rbox["x"] + rbox["width"] > lbox["x"] + 4:
+                    continue  # radio sits left of its label
+                best = rbox
+                break
+            if best:
+                cx = best["x"] + best["width"] / 2
+                cy = best["y"] + best["height"] / 2
+                log_callback(f"[168] Selecting radio '{label_text}' at live ({cx:.0f}, {cy:.0f})")
+                await page.mouse.move(cx, cy)
+                await asyncio.sleep(0.15)
+                await page.mouse.click(cx, cy)
+                await asyncio.sleep(0.3)
+                log_callback(f"[168] Radio selected: {label_text}")
+                return True
+            # no radio found on row — click the label itself with real mouse
+            cx = lbox["x"] + min(8.0, lbox["width"] / 2)
+            cy = lcy
+            log_callback(f"[168] Radio not found; clicking label '{label_text}' at ({cx:.0f}, {cy:.0f})")
+            await page.mouse.move(cx, cy)
+            await asyncio.sleep(0.15)
+            await page.mouse.click(cx, cy)
+            await asyncio.sleep(0.3)
+            log_callback(f"[168] Radio selected (label click): {label_text}")
+            return True
+    except Exception as e:
+        log_callback(f"[168] Live radio detection failed for '{label_text}': {e}")
+    return False
 
 
 async def _click_proceed(page: Page, log_callback):
@@ -287,8 +543,9 @@ async def _navigate_to_traces_2_0(page: Page, log_callback) -> Page:
 
     log_callback("[168] Clicking View Form 168 — waiting for TRACES 2.0 to load...")
     await update_browser_status(page, "168: Opening TRACES 2.0 portal...")
-    view_168 = page.locator("button.mat-mdc-menu-item", has_text="View Form 168, Income Tax Act 2025").first
-    await view_168.wait_for(state="visible", timeout=30000)
+    # Tag/label-tolerant matching + retry + diagnostics (issue #57): the exact
+    # `button.mat-mdc-menu-item` + full-label match timed out on live portal.
+    view_168 = await _find_view_form_168(page, log_callback, timeout_ms=30000)
 
     try:
         async with page.context.expect_page(timeout=40000) as new_page_info:
@@ -348,6 +605,22 @@ async def _download_168_for_year(traces2_page: Page, tax_year: str, download_dir
         download_dir = os.path.join(download_dir, "168")
         os.makedirs(download_dir, exist_ok=True)
 
+        # F-14 (#14): a closed Tax Year's Form 168 is immutable — skip any
+        # artifact already on disk instead of re-fetching it from the portal.
+        output_pdf = os.path.join(download_dir, f"{prefix}168-{ty_str}.pdf")
+        output_xls = os.path.join(download_dir, f"{prefix}168-{ty_str}-itd.xlsx")
+        output_txt = os.path.join(download_dir, f"{prefix}168-{ty_str}.txt")
+        need_pdf = not is_present(output_pdf)
+        need_xls = not is_present(output_xls)
+        need_txt = not is_present(output_txt)
+        if not (need_pdf or need_xls or need_txt):
+            log_callback(
+                f"[168] TY {tax_year} already present (PDF + Excel + TXT) — nothing to download")
+            return True, "Already present (PDF + Excel + TXT)", output_txt
+        for _needed, _path in ((need_pdf, output_pdf), (need_xls, output_xls), (need_txt, output_txt)):
+            if not _needed:
+                log_callback(f"[168] Already present — skipping: {os.path.basename(_path)}")
+
         # ── Select Tax Year (once per year — persists for all downloads) ─────
         log_callback(f"[168] Selecting Tax Year: {tax_year}")
         await update_browser_status(traces2_page, f"TRACES 2.0: Selecting TY {tax_year}...")
@@ -380,54 +653,54 @@ async def _download_168_for_year(traces2_page: Page, tax_year: str, download_dir
             await asyncio.sleep(pause_s)
 
         # ── PDF download ──────────────────────────────────────────────────────
-        log_callback("[168] Selecting Download PDF...")
-        await update_browser_status(traces2_page, "TRACES 2.0: Downloading PDF...")
-        await _select_radio(traces2_page, "Download PDF", log_callback)
-        output_pdf = os.path.join(download_dir, f"{prefix}168-{ty_str}.pdf")
-        async with traces2_page.expect_download(timeout=60000) as dl_info:
-            await _click_proceed(traces2_page, log_callback)
-        await (await dl_info.value).save_as(output_pdf)
-        log_callback(f"[Victory] Form 168 PDF downloaded: {os.path.basename(output_pdf)}")
-        await asyncio.sleep(1)
+        if need_pdf:
+            log_callback("[168] Selecting Download PDF...")
+            await update_browser_status(traces2_page, "TRACES 2.0: Downloading PDF...")
+            await _select_radio(traces2_page, "Download PDF", log_callback)
+            async with traces2_page.expect_download(timeout=60000) as dl_info:
+                await _click_proceed(traces2_page, log_callback)
+            await (await dl_info.value).save_as(output_pdf)
+            log_callback(f"[Victory] Form 168 PDF downloaded: {os.path.basename(output_pdf)}")
+            await asyncio.sleep(1)
 
         # ── Excel download (ITD native) ───────────────────────────────────────
-        _saved_xls = ""
-        try:
-            log_callback("[168] Selecting Download Excel...")
-            await update_browser_status(traces2_page, "TRACES 2.0: Downloading Excel...")
-            await _select_radio(traces2_page, "Download Excel", log_callback)
-            output_xls = os.path.join(download_dir, f"{prefix}168-{ty_str}-itd.xlsx")
-            async with traces2_page.expect_download(timeout=60000) as xls_dl_info:
-                await _click_proceed(traces2_page, log_callback)
-            await (await xls_dl_info.value).save_as(output_xls)
-            log_callback(f"[Victory] Form 168 Excel (ITD) downloaded: {os.path.basename(output_xls)}")
-            _saved_xls = output_xls
-        except Exception as xls_err:
-            log_callback(f"[Warning] Excel download failed: {xls_err}")
-        await asyncio.sleep(1)
+        _saved_xls = output_xls if not need_xls else ""
+        if need_xls:
+            try:
+                log_callback("[168] Selecting Download Excel...")
+                await update_browser_status(traces2_page, "TRACES 2.0: Downloading Excel...")
+                await _select_radio(traces2_page, "Download Excel", log_callback)
+                async with traces2_page.expect_download(timeout=60000) as xls_dl_info:
+                    await _click_proceed(traces2_page, log_callback)
+                await (await xls_dl_info.value).save_as(output_xls)
+                log_callback(f"[Victory] Form 168 Excel (ITD) downloaded: {os.path.basename(output_xls)}")
+                _saved_xls = output_xls
+            except Exception as xls_err:
+                log_callback(f"[Warning] Excel download failed: {xls_err}")
+            await asyncio.sleep(1)
 
         # ── TXT download ──────────────────────────────────────────────────────
-        _saved_txt = ""
+        _saved_txt = output_txt if not need_txt else ""
         tmp_path = ""
-        try:
-            log_callback("[168] Selecting Download Text...")
-            await update_browser_status(traces2_page, "TRACES 2.0: Downloading TXT...")
-            await _select_radio(traces2_page, "Download Text", log_callback)
-            output_txt = os.path.join(download_dir, f"{prefix}168-{ty_str}.txt")
-            tmp_path = output_txt + ".download"
-            async with traces2_page.expect_download(timeout=60000) as txt_dl_info:
-                await _click_proceed(traces2_page, log_callback)
-            await (await txt_dl_info.value).save_as(tmp_path)
-            os.replace(tmp_path, output_txt)
-            log_callback(f"[Victory] Form 168 TXT downloaded: {os.path.basename(output_txt)}")
-            _saved_txt = output_txt
-        except Exception as txt_err:
+        if need_txt:
             try:
-                if tmp_path and os.path.exists(tmp_path):
-                    os.remove(tmp_path)
-            except Exception:
-                pass
-            log_callback(f"[Warning] TXT download failed: {txt_err}")
+                log_callback("[168] Selecting Download Text...")
+                await update_browser_status(traces2_page, "TRACES 2.0: Downloading TXT...")
+                await _select_radio(traces2_page, "Download Text", log_callback)
+                tmp_path = output_txt + ".download"
+                async with traces2_page.expect_download(timeout=60000) as txt_dl_info:
+                    await _click_proceed(traces2_page, log_callback)
+                await (await txt_dl_info.value).save_as(tmp_path)
+                os.replace(tmp_path, output_txt)
+                log_callback(f"[Victory] Form 168 TXT downloaded: {os.path.basename(output_txt)}")
+                _saved_txt = output_txt
+            except Exception as txt_err:
+                try:
+                    if tmp_path and os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+                except Exception:
+                    pass
+                log_callback(f"[Warning] TXT download failed: {txt_err}")
 
         await update_browser_status(traces2_page, "TRACES 2.0: Form 168 Download Complete!")
         await asyncio.sleep(1)
@@ -465,6 +738,27 @@ async def download_168(page: Page, tax_years: list[str], download_dir_for_year,
     `on_year_start(tax_year)`, if given, fires right before that year's
     download begins."""
     results: dict[str, tuple[bool, str, str]] = {}
+    prefix = f"{pan}-" if pan else ""
+
+    # F-14 (#14): resolve already-saved years before opening TRACES 2.0.
+    pending: list[str] = []
+    for ty in tax_years:
+        _dir = download_dir_for_year(ty)
+        migrate_flat_docs_to_subfolders(_dir, log_callback)
+        migrate_168_subfolder_name(_dir, log_callback)
+        _sub = os.path.join(_dir, "168")
+        _ty_str = ty.replace("-", "_")
+        _pdf = os.path.join(_sub, f"{prefix}168-{_ty_str}.pdf")
+        _xls = os.path.join(_sub, f"{prefix}168-{_ty_str}-itd.xlsx")
+        _txt = os.path.join(_sub, f"{prefix}168-{_ty_str}.txt")
+        if is_present(_pdf) and is_present(_xls) and is_present(_txt):
+            log_callback(f"[168] TY {ty} already present — skipping portal fetch")
+            results[ty] = (True, "Already present (PDF + Excel + TXT)", _txt)
+        else:
+            pending.append(ty)
+    if not pending:
+        return results
+
     try:
         traces2_page = await _navigate_to_traces_2_0(page, log_callback)
     except Exception as e:
@@ -472,12 +766,12 @@ async def download_168(page: Page, tax_years: list[str], download_dir_for_year,
         log_callback(f"[Error] Failed to reach TRACES 2.0 for Form 168: {err}")
         reason = "Timed out — ITD dashboard still loading (try again)" if "Timeout" in err or "timeout" in err \
             else (err[:80] if len(err) <= 80 else err[:77] + "...")
-        for ty in tax_years:
+        for ty in pending:
             results[ty] = (False, reason, "")
         return results
 
     try:
-        for tax_year in tax_years:
+        for tax_year in pending:
             if on_year_start:
                 on_year_start(tax_year)
             download_dir = download_dir_for_year(tax_year)

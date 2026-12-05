@@ -2,6 +2,191 @@
 
 All notable changes to AayDocCapio are documented here.
 
+## [Unreleased]
+
+### New Features
+
+#### CESTAT case status in the Litigation hub (F-59, #59)
+- **CESTAT cases now sit beside ITAT and GSTAT in the Litigation hub** — save a case once and the hub keeps its parties, bench, stage and next hearing date
+- **Two ways to find a case** — by Diary No, or by Case No with its case type (Customs, Excise, Service Tax, Anti-dumping or Central Sale Tax)
+- **All nine CESTAT benches** — Delhi, Chandigarh, Mumbai, Ahmedabad, Bangalore, Allahabad, Kolkata, Chennai and Hyderabad
+- **The portal's captcha is handled for you** — a search needs no captcha input on the portal's normal path; when the portal does refuse a search, the app reads the image itself, refuses codes it is unsure of, refreshes the image and tries again a few times before saying plainly that it could not read it
+- **Next hearing date reaches the Dashboard and Calendar** — it appears as a case date and as a calendar event like any other tribunal date
+- **"Not listed yet" when there is no date** — newly filed matters with no hearing yet still show their parties, bench and status, and only get a calendar entry once a hearing is listed
+- **Close or reopen a case yourself** — your choice is kept through later refreshes and restarts, so a case you closed does not quietly reopen
+- **Scheduled refresh you can switch off** — a CESTAT next hearing dates toggle in Auto-Fetch settings turns the background refresh on or off, alongside the ITAT and GSTAT ones
+- **A note on the portal's quirks** in `Documentation/cestat-case-status.md`
+
+#### e-Proceedings: "Of Other PAN/TAN" role and response history (F-54, #54)
+- **Both portal roles are synced in one run** — the client's own proceedings and the proceedings of every client the login represents ("Of Other PAN/TAN")
+- **Other-PAN notices are filed under their real client** — saved in `e-Proceedings/of-other-pan/<PAN>-<client>/`, with the PAN and name recorded in the proceeding metadata, and shown as that client's cases in the e-Proceedings workspace (matched to the vault when the client is there)
+- **Every page of the list is read**, not just the first ten proceedings
+- **Response history per notice** — response due date, whether a reply was filed and when, plus each reply's remarks, Full/Partial type, who filed it, its attachments and acknowledgement
+- **DIN recorded** — the portal's ITBA document reference number is kept and shown in the document viewer
+- **Incremental** — a repeat run downloads nothing and reports "Up to date"; a previously downloaded replied notice is re-read once, without re-downloading files, to fill in its submission date
+
+#### Backup and restore (F-19, #19)
+- **A new Backup & Restore section in Settings** — shows the last backup, its result, the next scheduled run, where backups are kept and how much of the maximum size is used
+- **One-click full backup** to a folder of your choice; later backups are incremental and only carry what changed
+- **Scheduled backups** — daily, weekly, every N days or every N hours, with a run time, active weekdays, a full-backup interval, and a missed run caught up on the next launch
+- **A maximum backup size and retention** — keep the last few backup sets and drop old ones; the newest backup and everything needed to restore it are never deleted
+- **Purge old backups** shows exactly what will be deleted and asks first
+- **Restore wizard** — pick a backup folder or file, see each snapshot's date, clients and documents, validate it, then restore everything, settings and clients only, or documents only
+- **Safe by design** — failures, cancels and a full disk never replace the last good backup, a lock prevents two backups at once, and restore goes through a staging copy with an automatic pre-restore safety backup
+- **Optional password protection** — off by default; the password is never saved
+- **Backup guide** in `Documentation/BACKUP_RESTORE.md` and the format in `Documentation/data_dictionary.md`
+
+#### Sortable column headers, Litigation dashboard first (F-47, #47)
+- **Click any column header to sort** — click again to reverse it, and the arrow shows the active column and direction
+- **The Litigation dashboard sorts first** — by Module, Client, Type, Issued, Reply due, Status, Urgency or Case, with the side pane following the selected case
+- **Sorting never separates a row from its widgets** — tick boxes, buttons and inline editors stay with their client because the records are sorted and the rows rebuilt, and the chosen sort survives filtering and search
+- **Also covered** — GSTAT and ITAT cases, litigation matters fees, GST proceedings, challan viewer, log history, the main clients table, Home downloads, the client picker and Download TDS challans; the remaining dialog tables are being completed
+- **Live progress tables stay unsorted** — batch, challan-generation and return-status progress rows are job slots filled by position, so reordering would detach a status update from its job
+
+#### GST e-Proceedings and Litigation catch up with Income Tax (B-40, #40)
+- **GST cases now behave like Income Tax cases** — related notices, orders and appeals are grouped into one proceeding, with an open/closed lifecycle you control
+- **Close or reopen a GST case** — your choice is remembered across refreshes and app restarts; a closed case shows a CASE CLOSED badge, a reopened one says so
+- **Four tabs on every GST case** — Overview, Case Timeline, Appeals & Orders and Limitations
+- **Timeline of the case** — every notice, reply, order and appeal in the order they happened, each one openable
+- **Limitation and appeal clocks** — reply due, demand-order limitation, first appeal, Tribunal appeal, each with the rule it comes from and a "computed guidance, not legal advice" note
+- **Thirteen KPI cards, all clickable** — every card filters the list to exactly what it counts, including fresh notices, due within 7 and 15 days, under appeal, closed by order, remanded, overdue limitations and total demand
+- **Rich case detail** — attachment mix, linked cases in the same proceeding, hearing and adjournment dates and the next deadline at a glance
+- **Copy Case ID, open the folder, and export the table to Excel-friendly CSV**
+- **The Litigation hub now shows Issued and Reply-due dates** for every case, a per-case timeline and a log of what was done on it (closed, reopened, replied, linked, hearings)
+- **GST cases open from the hub** — double-click jumps straight to the GST Proceedings screen with that case selected
+- **Income Tax and GST counts side by side** in the hub, plus how many cases are under appeal and how many matters each client has
+
+#### Deleting a client now cleans everything up (B-40, #40)
+- **No more leftovers after deleting a client** — their litigation matters and fees, case and document notes, hearing dates, GST and Income Tax proceeding records, download and run history are all removed
+- **The client's document folder is moved, not destroyed** — it goes to a `_Deleted Clients` folder inside your documents folder, so nothing is lost by accident; a permanent erase is a separate, twice-confirmed option
+- **One confirmation window for every delete path** — the row menu, the bulk delete and Client Master all show exactly what will be removed before anything happens
+- **Open screens refresh themselves** after a delete
+
+#### GST dates and Case IDs are now correct (B-40, #40)
+- **The Due Date column is no longer read as the Issued date** — both now come from the right column, and when two date columns appear one is no longer silently dropped
+- **Dates written as "17 Nov 2025" are understood** — they show in the same 17-Nov-2025 style as Income Tax, and case status (open / overdue) is correct as a result
+- **Placeholders such as "As Applicable*" no longer appear as dates**
+- **Reference and Case ID can never both show the same number** — an old Case ID that was really a copy of the Reference is no longer shown, the portal's real case number is kept, and the application ID has its own label
+
+#### GST appeal chain, folder due dates and the strict 3-month appeal window (F-133, #133)
+- **Due dates no longer go missing** — when the portal's case list only says "As Applicable*", the real reply/payment due date recorded inside that case's folder is used instead, so those notices now show their date and become overdue at the right time
+- **An appeal now belongs to the order it challenges** — the appeal is a separate portal case, so it used to sit in its own group forever; it is now linked back to the order, one proceeding shows the whole chain, and the order closes with the appeal noted
+- **First appeal window is strictly 3 months** — as decided for this fix, the extra one-month condonation is not counted; an order whose 3 months pass with no appeal is shown as Urgent overdue (still open, just flagged)
+- **The second appeal (Tribunal) clock starts from the appeal order** — 3 months, and it shows as overdue once that window closes
+- **An open appeal is never overdue**, and neither is a hearing
+
+#### Bulk close, reopen and mark replied on GST cases (F-133, #133)
+- **Tick cases on the GST Proceedings list** — every row has a checkbox, and select-all takes exactly what the current search and filters are showing
+- **One tick covers the whole proceeding** — ticking a notice also ticks its order and appeal, so a chain can no longer be half-closed
+- **Close, Reopen or Mark replied in one action** — the change is saved once and a single message says how many cases it touched
+- **Buttons only light up when they would change something** — Close for open cases, Reopen for closed ones, Mark replied for open notices still waiting on a reply
+
+#### GST portal login with captcha solving (F-21)
+- **Automated GST portal login** — a Playwright-based async login that reads the portal's login captcha and signs in, matching the existing ITD automation conventions
+- **Confident captcha reading** — four independent readers (a local CNN via `onnxruntime`, ddddocr at two thresholds, and a multi-render ddddocr vote) with conservative submit rules; unsure reads are refreshed rather than guessed
+- **Bundled model** — a compact 6-head CNN (≈1.68M params) trained on synthetic data covering the three observed captcha styles plus captchas harvested from accepted live logins; PyTorch is a dev-only dependency, runtime uses `onnxruntime`
+- **Robust retries** — up to six refreshes until confident, credential fields are refilled when the portal clears them after a rejected captcha, and the verdict is read from the portal's error text
+- Synthetic generator, trainer and ONNX exporter are included for reproducibility, with an ADR and model card
+
+#### GST credentials per client (F-20)
+- **Optional GST Username + GST Password on each client** in the Add/Edit Client modal, each with its own show/hide toggle; stored Fernet-encrypted in the vault alongside the ITD password
+- **Import/export support** — vault add/update, CSV/Excel import, export and the import template gain optional GST columns; existing files without them import exactly as before
+- **Legacy records keep working** — clients with no GST credentials are unchanged
+
+#### Dark mode, accessibility, and customizable keyboard shortcuts (F-17, #101)
+- **Dark mode across the whole app** — the saved theme is applied before the UI is built and pages are rebuilt when it changes, so there are no light cards or unreadable text left over; "Follow system theme" is supported too
+- **Accessibility improvements** — WCAG AA contrast checks, visible focus styles, accessible widget names, and white check marks in the dark palette
+- **Customizable keyboard shortcuts** — a shortcut registry with sensible defaults, menu hints, and a Settings/Help editor that blocks conflicting or unsafe keys and saves your choices to the vault
+- **Theme-invariant log colours** — Live Logs now use theme tokens instead of hardcoded hex colours
+
+#### Faster repeat downloads — skip files that are already saved (F-14, #14)
+- **Every document type now checks the client folder before contacting the portal** — if a file is already saved (and not empty), that download is skipped. This is the same "diff fetch" behaviour e-Proceedings has had since F-2, extended to Form 26AS, Form 168, Filed Returns (Form/Receipt/JSON/Intimation), Tax Challans and AIS/TIS
+- **Re-running a batch for an already-downloaded client is now fast** — no portal clicks, no re-waiting for the same PDF to generate, no repeated PDF unlocking
+- **Partial downloads are handled per file** — e.g. if the 26AS PDF is present but the TXT is missing, only the TXT is fetched; the same applies to Form 168's PDF/Excel/TXT and each Filed Return artifact
+- **Status text distinguishes "already present" from "downloaded"** — e.g. "✅ 26AS — Already present (PDF + TXT)", "✅ Filed Returns — Up to date (N file(s) already present)"
+
+To force a fresh copy of a document, delete that file from the client folder and download again.
+
+#### Scheduled e-Proceedings auto-fetch (F-13)
+- **Optional background sync** — a Settings switch keeps e-Proceedings up to date automatically at a chosen time on chosen days; it is off by default
+- **You decide the workload** — set clients per day (1–500), then either continue every day or spread the work across 1–3 days, split by client count or by group; cases can also rotate so the same clients are not always fetched first
+- **IP-protection pacing** — adjustable cooldowns between clients and between documents, random extra delay, a per-run time budget, timeout retries, and a longer back-off if the portal signals a rate limit
+- **Password-change protection** — if the portal rejects a saved password, that client is marked "Password needs update", you are notified, and auto-fetch skips the client until the password is changed
+- **Full control while it runs** — a progress window with Skip current, Skip future, Pause/Resume, Restart and Stop; the remaining queue is saved so a restart or crash resumes where it left off
+
+#### View saved challans (F-12)
+- **New "View Challans" window** under E-Pay Tax (also on the Income Tax E-Pay Tax tab and the TDS hub) — see every challan already generated (Unpaid) or downloaded (Paid) in an earlier session, without logging in or fetching anything again
+- **Filter by client, Paid / Unpaid, and year**, or search by filename/CRN; the list shows the client, year, type, date and size
+- **Double-click a row to open the challan PDF/PNG, or use Open Folder** to jump to the exact folder it is saved in
+- Recognises older folder names too, so files saved by previous app versions still appear
+
+#### e-Proceedings Documents (F-60)
+- **Download every e-Proceedings document for a client in one pass** — all notices, letters and orders the department issued (via each notice's "Notice/Letter Pdf"), plus the client's own submitted responses: their attachments ("View Response") and acknowledgements. PDFs are not password-protected; any owner-encrypted client-uploaded attachments are unlocked automatically
+- **Everything is organized per proceeding** — files land in `e-Proceedings/<NN>-<Proceeding Name>/notice-…/response-…/` folders inside the client's year folder, keeping portal filenames
+- **A new "e-Proceedings Documents" checkbox** in the Download picker and the inline Download Documents tab, alongside the other document types; e-Proceedings is not year-scoped (the portal itself often shows "Assessment Year: Not Available"), so the result is recorded against every selected year
+- **A new "View e-Proceedings" window** (Tools menu, or right-click a client in the grid) — browse proceedings with file counts and sizes, see each file tagged as Notice or Response, and open any file or the whole proceeding folder with a double-click
+- **Clear per-client outcomes** — "✅ Downloaded (n file(s))", "⬜ No e-Proceedings found" when the portal shows no records, and partial-failure warnings instead of silent gaps
+- **Incremental sync (F-2)** — repeat downloads no longer re-fetch everything. Each sync compares the portal's notices with what's already saved (by reference ID and issue date) and downloads **only new or changed documents**; a run with nothing new finishes with "✅ e-Proceedings — Up to date (N unchanged)" and creates no duplicates
+
+### Bug Fixes
+
+#### A damaged data file no longer stops the app from opening (#62)
+- **A vault entry that is not a client object is skipped**, so one bad `null` or string in `tax_vault.json` no longer aborts startup
+- **A missing `label` in `assessment_years.json` is rebuilt from its year**, and entries that cannot be repaired are skipped instead of crashing the Settings bar or Manage Years dialog
+- **An unreadable vault is preserved** as `tax_vault.json.corrupt-YYYYMMDD-HHMMSS` instead of later being overwritten with an empty one
+- **The vault is written atomically**, so an interrupted save cannot leave a half-written file
+
+#### A missing Python package no longer crashes startup (#55)
+- **A plain message replaces the raw traceback** when PyQt6 or Playwright is not installed, with the exact command to fix it (`python -m pip install -r requirements.txt`)
+- **A hub that fails to build can no longer take the whole window down** — Litigation, Income Tax and GST error notes are now ignored until the Activity Log panel exists, instead of crashing the startup sequence
+- **Calendar sync problems only disable the calendar line** in Settings instead of aborting the Settings page; the reason goes to the Activity Log
+- **Windows gets the same message in a dialog**, and Linux/macOS get it on the terminal, so a missing package is never silent
+
+#### 26AS conversion and User Manual work on Python 3.10/3.11 (#56)
+- **Two source files no longer use a backslash inside an f-string expression** — that syntax only became legal in Python 3.12, so Python 3.10/3.11 raised `SyntaxError: f-string expression part cannot include a backslash`
+- **Tools → Convert 26AS TXT → Excel + HTML now runs** on those versions instead of silently doing nothing
+- **Help → User Manual now opens** on those versions instead of failing at the import
+
+#### "Add ITAT Case" opens the form again
+- **Fixed the button doing nothing** — pressing **Add ITAT Case** on the Litigation hub's ITAT tab failed before the form could appear, because the Save/Cancel row used a part of the window toolkit that the screen's file never loaded; it is now loaded
+- **Saving works end to end** — the form opens with Bench, Appeal Type, Appeal Number and Year, Save adds the case to the list straight away, and Cancel closes without adding anything
+- **A guard test now catches this whole class of bug** — `tests/test_itat_add_case.py` fails the build if any screen uses a toolkit widget it has not loaded, and also opens the Add dialog and saves through it, so a silent button cannot slip back in
+
+#### Activity Log shows the time again (#58)
+- **The log parser now accepts the full date-time stamp** written to `app.log`, so each line again shows its time and the message keeps its own colour
+- **Older time-only log lines still parse** for anyone with an existing log file
+
+#### e-Proceedings keeps going when one order popup stays open (#135)
+- **Fixed a sync stopping with "could not open" and downloading nothing** after a closed proceeding's **Download Closure Order** popup failed to show its Download button: that popup's backdrop stayed over the list and blocked the next proceeding's button, so the run gave up on the whole client
+- **The order popup is now given time to render** instead of being checked once — slow portal loads no longer count as "the popup never opened"
+- **A popup that cannot be closed is removed safely** before moving on, and the next proceeding is opened with a retry and a direct fallback click
+- **A proceeding that still cannot be opened keeps the documents already downloaded for it**, and an empty order popup no longer records an order that points at an empty folder
+
+#### Adding a GST-only or TDS-only client no longer overwrites the previous one (#52)
+- **Every new GST-only or TDS-only client now gets its own entry** — clients with no PAN were being matched to each other, so a second such client replaced the first, taking its login, password, group and email with it
+- **A GST or TDS login that is already in use is now refused with a clear message** naming the client that owns it, instead of silently taking the login over; editing a client keeps its own login
+- **A PAN / TAN that already belongs to a client is never silently re-pointed** — saving the same PAN / TAN with a *different* GST or TDS login is refused and points to Edit Client, while re-saving the same client (same PAN / TAN and same login) still just updates it
+- **Saving a client with a login box left empty keeps the login already stored** instead of wiping it
+- **Bulk import follows the same rule** — two different GST-only or TDS-only rows in one file are now both added (previously the second was reported as an "update" and replaced the first), and a row whose login already exists is listed as an error for that row only
+
+#### Real client details removed from the codebase, docs and examples (#25)
+- **All examples, placeholders, sample mockups, tests and docs now use clearly fake data** — no real client name, username, company name, TAN, PAN, GSTIN, email or password appears anywhere in the repository or its history going forward
+- **Approved placeholders are standardised** — names `Sample Client` / `Sample Pvt Ltd` / `Test User`, PAN `AABCP1234F`, TAN `ABCD12345E`, GST username `GSTLOGIN01`, email `client@example.com`, and only obvious test passwords such as `testpass`
+- **A guard test now blocks regressions** — `test_no_real_identifiers.py` fails the build if a known real identifier or a non-placeholder PAN/TAN value is committed
+- **Contributor rule added** — `AGENT.md` now forbids using a real client's details as an example in code, docs, tests, CHANGELOG, commit messages or PR text
+- Leaked details previously posted in an upstream pull-request discussion were also redacted
+
+#### Starting an ITR Processing Status check no longer crashes the app (F-67)
+- **Fixed the app closing as soon as a Return Status check was started** — the progress dialog referenced Pause/Restart/Skip-Future handlers that only exist on the challan-generation dialog; in PyQt6 the resulting `AttributeError` inside the signal slot aborted the process. The unused buttons are removed, so status checks run normally
+
+#### Auto-fetch password warning shown in client grid (#13)
+- **Clients whose saved portal password was rejected now show a warning directly in the main client grid**, instead of only in the scheduled auto-fetch status — so you can spot a password that needs updating without opening the auto-fetch window
+
+#### Download Documents tab can now pick the year and run (B-1)
+- **Fixed downloads started from Income Tax ▸ Download Documents always being blocked** with "Please select at least one Assessment / Tax Year" — that tab had no year selector of its own, and the only one in the app lives on the Home screen, which isn't visible from the Income Tax hub
+- **The tab now has its own Assessment / Tax Year selector**, with the same multi-year picking and ⚙ Manage Years shortcut as Home; the two stay in step both ways, so a year chosen in either place applies everywhere
+- **The year selector is greyed out while a batch is running**, like the Home one already was
+
 ## [2.4.6] — 2026-09-22
 
 ### New Features

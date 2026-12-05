@@ -184,3 +184,74 @@ Create a **fresh BrowserContext** for every client. Destroy it immediately after
 ### Implications
 - Slightly longer total batch time, but far more reliable
 - Live countdown (`⏸ Cooling down... 5s / 4s / 3s / …`) shown in the Batch Progress dialog
+
+---
+
+## ADR-09 — GST case lifecycle, litigation action history and quarantined client deletion (B-40, #40)
+
+**Date:** 2026-11-30  
+**Status:** Accepted  
+**Full record:** `Documentation/ADR-gst-proceedings-lifecycle.md`
+
+### Context
+GST e-Proceedings was a flat notice table with no lifecycle, timeline or
+limitation clocks, and the Litigation hub had no issued/due dates, no per-case
+history and no way to open a GST case. Deleting a client removed only the roster
+entry, leaving matters, notes, proceedings and history behind.
+
+### Decision
+1. A **manual** close/reopen stored in the new vault key `gst_case_state` is the
+   final word over the derived "has an order" state; `eproc_case_state` stays
+   Income-Tax-only.
+2. `ui/gst_proceedings_model.py` is the single source of case data for both the
+   GST workspace and the GST litigation adapter (no duplicated status or
+   limitation maths).
+3. GST `_meta.json` and the litigation store both move to **schema 2**: portal
+   ids stay strictly apart, and the store gains a capped per-case action history.
+   Schema-1 data is read as-is and migrates on the next write.
+4. Limitation dates are **computed guidance**, always labelled as such, with the
+   rule shown per row; unparseable inputs never produce a guessed date.
+5. Dates normalise in the **model**, never in the parser, so the archived portal
+   text and `notice_key` stay stable.
+6. Deleting a client **quarantines** its folder to `<root>/_Deleted Clients/`
+   unless the user twice opts into permanent erase; boundary-based key matching
+   protects sibling clients.
+
+### Implications
+- `gst_case_state` has two writers (workspace and litigation store), last write wins.
+- Old `_meta.json` files show no Case ID until the next GST download refreshes them.
+- Quarantined folders accumulate until the user clears them.
+
+---
+
+## ADR-10 — Backup and restore: repository format, chain rules, scheduling scope (F-19, #19)
+
+**Date:** 2026-11-30  
+**Status:** Accepted  
+**Full record:** `Documentation/ADR-backup-restore.md`
+
+### Context
+The vault and all downloaded documents existed only as the live working copy, with no backup, no
+restore flow and no protection against a lost app-data folder. Document sets are large enough that
+copying everything each run is impractical.
+
+### Decision
+1. A dedicated repository (`AayDocCapio-Backups/`) in a user-chosen folder: `catalog.json`, a `.lock`,
+   and ZIP64 `.adcbak` snapshots of `manifest.json` + `payload/...` with relative paths only.
+2. Full first, then incrementals with a base-full and parent-snapshot pointer plus deletion
+   tombstones; a full is forced on user request, interval, broken chain or compaction. The newest
+   chain is never deleted and old chains go only as complete units.
+3. Temp-write → verify (integrity, manifest, sizes, SHA-256) → atomic rename, catalog updated after
+   commit, lock file for mutual exclusion, pre-restore safety backup.
+4. Encryption optional and **off by default**; the password is never stored, so encrypted
+   repositories cannot back up unattended and chains never mix encrypted and plain snapshots.
+5. Scheduling is **in-app only** with catch-up on launch, deferred while a batch download runs.
+6. Defaults: 10 GB cap, last 3 chains and 90 days retention, documents included, diagnostic logs not,
+   deleted-client folders included.
+7. Local destinations only; no cloud integration.
+
+### Implications
+- A restore needs the full snapshot and every incremental in its chain; a broken chain is refused.
+- Large document sets will trigger compaction rather than endless incrementals under the 10 GB cap.
+- Scheduled runs of an encrypted repository require the user to be present.
+- An unencrypted repository is as sensitive as the app-data folder itself.
