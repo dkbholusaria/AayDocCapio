@@ -342,6 +342,18 @@ def test_build_queue_keeps_gst_only_clients():
     assert keys == {"AABCP1234F", "GST:GSTLOGIN01"}
 
 
+def test_leftover_queue_is_topped_up_to_the_daily_cap():
+    """One client left over from a stopped run must not shrink the next run to
+    that single client — the rest of the rotation still gets its turn."""
+    clients = _clients(6)
+    cfg = _cfg(clients_per_day=20, queue_remaining=["PAN0000003"])
+    selected, state = build_queue(clients, cfg)
+    keys = [client_key(c) for c in selected]
+    assert len(keys) == 6
+    assert keys[0] == "PAN0000003"
+    assert set(keys) == {client_key(c) for c in clients}
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed = 0

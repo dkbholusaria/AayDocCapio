@@ -748,7 +748,7 @@ class BatchProgressDialog(QDialog):
         self._row_key_to_row = {}   # (pan, ay_label) → row
         self._counted_keys: set = set()   # (pan, ay_label) already counted toward done
         self._done_count   = 0
-        self._total        = len(self._client_year_pairs)
+        self._total        = len(self._rows)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 14, 16, 12)
@@ -758,14 +758,17 @@ class BatchProgressDialog(QDialog):
         ay_tag = (f" &nbsp;·&nbsp; <span style='color:{_bt.accent}'>{ay}</span>") if ay else ""
         clients_tag = (f"{len(targets)} client(s)" if not self._multi_year
                        else f"{len(targets)} client(s) × {len(year_specs)} year(s)")
+        if self._extra_rows:
+            clients_tag += f" + {len(self._extra_rows)} tribunal action(s)"
         title = QLabel(f"<b>{mode_label}</b> — {clients_tag}{ay_tag}")
         title.setStyleSheet(f"font-size:14px; color:{_bt.text_primary}; background:transparent;")
         layout.addWidget(title)
 
         # ── Table ─────────────────────────────────────────────────────────────
-        self._table = QTableWidget(len(self._client_year_pairs), 5)
+        self._table = QTableWidget(len(self._rows), 5)
         self._table.setHorizontalHeaderLabels(["Name", "Year", id_label, "Status", "Save Path"])
-        if not self._multi_year:
+        # Extra action rows carry no year — keep the column when there are any.
+        if not self._multi_year and not self._extra_rows:
             self._table.setColumnHidden(self._COL_YEAR, True)
 
         hdr = self._table.horizontalHeader()
@@ -802,11 +805,8 @@ class BatchProgressDialog(QDialog):
             f"QPushButton:hover{{background:{_bt.bg_table_alt};border-radius:4px;}}")
         self._table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
-        for row, (tgt, spec) in enumerate(self._client_year_pairs):
-            pan  = tgt.get("pan", "")
-            name = tgt.get("name", "—")
-            ay_label = spec["ay_label"]
-            self._row_key_to_row[(self._client_ident(tgt), ay_label)] = row
+        for row, (ident, name, id_value, ay_label) in enumerate(self._rows):
+            self._row_key_to_row[(ident, ay_label)] = row
             self._table.setRowHeight(row, 40)
 
             name_item = QTableWidgetItem(name)
@@ -818,7 +818,7 @@ class BatchProgressDialog(QDialog):
             year_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter)
             self._table.setItem(row, self._COL_YEAR, year_item)
 
-            pan_item = QTableWidgetItem(pan)
+            pan_item = QTableWidgetItem(id_value)
             pan_item.setForeground(QColor(_bt.text_muted))
             pan_item.setFont(QFont(_MONO_FONT, 10))
             pan_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter)
@@ -840,11 +840,11 @@ class BatchProgressDialog(QDialog):
 
         # ── Progress bar ──────────────────────────────────────────────────────
         self._progress_bar = QProgressBar()
-        self._progress_bar.setRange(0, len(self._client_year_pairs))
+        self._progress_bar.setRange(0, len(self._rows))
         self._progress_bar.setValue(0)
         self._progress_bar.setFixedHeight(18)
         self._progress_bar.setTextVisible(True)
-        self._progress_bar.setFormat(f"0 / {len(self._client_year_pairs)} done")
+        self._progress_bar.setFormat(f"0 / {len(self._rows)} done")
         self._progress_bar.setStyleSheet(
             f"QProgressBar{{border:1px solid {_bt.border};border-radius:9px;"
             f"background:{_bt.scrollbar_handle};text-align:center;font-size:11px;"
@@ -986,9 +986,9 @@ class BatchProgressDialog(QDialog):
 
         self._rows_data  = {}
 
-        for tgt, spec in self._client_year_pairs:
-            self._rows_data[(self._client_ident(tgt), spec["ay_label"])] = {
-                "name": tgt.get("name", ""), "ay_label": spec["ay_label"],
+        for ident, name, _id_value, ay_label in self._rows:
+            self._rows_data[(ident, ay_label)] = {
+                "name": name, "ay_label": ay_label,
                 "path": "", "status": "Waiting", "ts": ""}
 
         self._update_signal.connect(self._on_update)
@@ -1233,19 +1233,18 @@ class BatchProgressDialog(QDialog):
 
         ws.row_dimensions[1].height = 22
 
-        for seq, (tgt, spec) in enumerate(self._client_year_pairs, start=1):
-            pan     = tgt.get("pan", "")
-            key     = (pan, spec["ay_label"])
+        for seq, (ident, _name_, _id_, ay) in enumerate(self._rows, start=1):
+            key     = (ident, ay)
             data    = self._rows_data.get(key, {})
             row_num = seq + 1
             folder  = data.get("path", "")
             status  = data.get("status", "—")
-            name    = data.get("name", tgt.get("name", ""))
+            name    = data.get("name", _name_)
             row_ts  = data.get("ts", "")
 
             ws.cell(row=row_num, column=1, value=seq).alignment = center
             ws.cell(row=row_num, column=2, value=name).alignment = left
-            ws.cell(row=row_num, column=3, value=spec["ay_label"]).alignment = center
+            ws.cell(row=row_num, column=3, value=ay).alignment = center
 
             if folder and os.path.exists(folder):
                 cell = ws.cell(row=row_num, column=4, value=folder)
@@ -1362,18 +1361,17 @@ class BatchProgressDialog(QDialog):
                 cell.alignment = center; cell.border = border
                 ws.column_dimensions[get_column_letter(col_idx)].width = w
             ws.row_dimensions[1].height = 22
-            for seq, (tgt, spec) in enumerate(self._client_year_pairs, start=1):
-                pan     = tgt.get("pan", "")
-                key     = (pan, spec["ay_label"])
+            for seq, (ident, _name_, _id_, ay) in enumerate(self._rows, start=1):
+                key     = (ident, ay)
                 data    = self._rows_data.get(key, {})
                 row_num = seq + 1
                 folder  = data.get("path", "")
                 status  = data.get("status", "—")
-                name    = data.get("name", tgt.get("name", ""))
+                name    = data.get("name", _name_)
                 row_ts  = data.get("ts", "")
                 ws.cell(row=row_num, column=1, value=seq).alignment = center
                 ws.cell(row=row_num, column=2, value=name).alignment = left
-                ws.cell(row=row_num, column=3, value=spec["ay_label"]).alignment = center
+                ws.cell(row=row_num, column=3, value=ay).alignment = center
                 if folder and os.path.exists(folder):
                     cell = ws.cell(row=row_num, column=4, value=folder)
                     cell.hyperlink = folder; cell.font = link_font; cell.alignment = left

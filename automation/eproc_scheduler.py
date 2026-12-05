@@ -360,6 +360,14 @@ def build_queue(clients: list[dict], cfg: dict, today: date | None = None) -> tu
 
     if pending:
         selected = pending[:cap]
+        # A leftover queue smaller than the daily cap must not shrink the run:
+        # top it up from the rotation so the remaining clients still get their
+        # turn instead of waiting behind the leftover one.
+        if len(selected) < cap:
+            have = {client_key(c) for c in selected}
+            rest = [c for c in _rotated(scoped, config["rotation_cursor"])
+                    if client_key(c) not in have]
+            selected += rest[:cap - len(selected)]
         config["queue_remaining"] = _pans(pending[cap:])
         return selected, config
 
