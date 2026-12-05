@@ -47,7 +47,7 @@ def test_tribunal_flags_default_on_and_normalise():
     assert cfg["fetch_itat"] is True
     assert cfg["fetch_gstat"] is True
     assert litigation_fetch_enabled(cfg) is True
-    off = normalise_config({"fetch_itat": False, "fetch_gstat": "no"})
+    off = normalise_config({"fetch_itat": False, "fetch_gstat": "no", "fetch_cestat": False})
     assert off["fetch_itat"] is False
     assert off["fetch_gstat"] is False
     assert litigation_fetch_enabled(off) is False
@@ -58,9 +58,9 @@ def test_litigation_cases_follow_flags():
     try:
         store.add_itat_case(dict(ITAT))
         store.add_gstat_case(dict(GSTAT))
-        cases = litigation_cases(store, normalise_config({}))
+        cases = litigation_cases(store, normalise_config({"fetch_cestat": False}))
         assert {c["module"] for c in cases} == {"itat", "gstat"}
-        only_gstat = litigation_cases(store, normalise_config({"fetch_itat": False}))
+        only_gstat = litigation_cases(store, normalise_config({"fetch_itat": False, "fetch_cestat": False}))
         assert [c["module"] for c in only_gstat] == ["gstat"]
         assert only_gstat[0]["params"]["search_value"] == GSTAT["search_value"]
         itat = next(c for c in cases if c["module"] == "itat")

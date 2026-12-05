@@ -30,6 +30,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "fetch_gst": True,
     "fetch_itat": True,
     "fetch_gstat": True,
+    "fetch_cestat": True,
     "last_run_finished": "",
     "last_run_summary": {},
     "next_run_at": "",
@@ -162,6 +163,7 @@ def normalise_config(raw: dict | None) -> dict[str, Any]:
     cfg["fetch_gst"] = _as_bool(source.get("fetch_gst"), True)
     cfg["fetch_itat"] = _as_bool(source.get("fetch_itat"), True)
     cfg["fetch_gstat"] = _as_bool(source.get("fetch_gstat"), True)
+    cfg["fetch_cestat"] = _as_bool(source.get("fetch_cestat"), True)
 
     cfg["last_run_finished"] = str(source.get("last_run_finished", "") or "")
     summary = source.get("last_run_summary", {})
@@ -477,7 +479,7 @@ def format_countdown(seconds: int) -> str:
 def litigation_fetch_enabled(cfg: dict | None) -> bool:
     """True when either tribunal next-hearing feed is enabled."""
     config = normalise_config(cfg)
-    return bool(config["fetch_itat"] or config["fetch_gstat"])
+    return bool(config["fetch_itat"] or config["fetch_gstat"] or config["fetch_cestat"])
 
 
 def litigation_cases(store, cfg: dict | None) -> list[dict]:
@@ -538,6 +540,24 @@ def litigation_cases(store, cfg: dict | None) -> list[dict]:
                     "headless": True,
                 },
             })
+    if config["fetch_cestat"]:
+        from automation.cestat_case_status import fetch_cestat_case_status
+        # Yield a stub CESTAT row so the UI shows a pending item
+        out.append({
+            "module": "cestat",
+            "id": "stub",
+            "label": "CESTAT — next hearing",
+            "params": {
+                "bench": "209",
+                "case_type": "1",
+                "search_value": "",
+                "year": "",
+                "max_attempts": 3,
+                "pace_ms": 3000,
+                "wall_limit_s": 60,
+                "headless": True,
+            },
+        })
     return out
 
 
