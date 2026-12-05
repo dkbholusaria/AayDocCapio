@@ -693,11 +693,15 @@ class EProceedingsWorkspace(QWidget):
 
     @staticmethod
     def _matches_query(case, query: str) -> bool:
+        q = (query or "").lower().replace("_", " ").strip()
+        if not q:
+            return True
         haystack = " ".join([
             case.name, case.pan, case.id, case.proc_name,
             case.assessee.ward or "",
-        ] + list(case.ays)).lower()
-        return query in haystack
+            getattr(case, "owner", "") or "",
+        ] + list(case.ays)).lower().replace("_", " ")
+        return q in haystack
 
     def _matches_kpi(self, case) -> bool:
         key = self._kpi_filter
@@ -920,19 +924,22 @@ class EProceedingsWorkspace(QWidget):
         body.setContentsMargins(9, 8, 9, 8)
         body.setSpacing(5)
 
+        represented = bool(getattr(case, "represented", False))
+        owner = (getattr(case, "owner", "") or "").strip()
+        display_name = owner if (represented and owner) else case.name
+
         top = QHBoxLayout()
         top.setContentsMargins(0, 0, 0, 0)
         top.setSpacing(7)
-        top.addWidget(_avatar(case.name, case.pan, 34),
+        top.addWidget(_avatar(display_name, case.pan, 34),
                       0, Qt.AlignmentFlag.AlignTop)
 
         middle = QVBoxLayout()
         middle.setSpacing(3)
-
         name_row = QHBoxLayout()
         name_row.setContentsMargins(0, 0, 0, 0)
         name_row.setSpacing(4)
-        name_label = _lbl(_short(case.name, 20), 11, bold=True)
+        name_label = _lbl(_short(display_name, 20), 11, bold=True)
         name_label.setSizePolicy(QSizePolicy.Policy.Ignored,
                                  QSizePolicy.Policy.Preferred)
         name_label.setMinimumWidth(0)
@@ -944,9 +951,22 @@ class EProceedingsWorkspace(QWidget):
         name_row.addStretch(1)
         middle.addLayout(name_row)
 
+        if represented:
+            other_label = _lbl(
+                _short(f"Other PAN/TAN \u203a {case.name}", 34), 9,
+                color=t.text_muted)
+            other_label.setToolTip(
+                f"Notice belongs to {owner}, other PAN/TAN: {case.pan} {case.name}")
+            other_label.setSizePolicy(QSizePolicy.Policy.Ignored,
+                                      QSizePolicy.Policy.Preferred)
+            other_label.setMinimumWidth(0)
+            middle.addWidget(other_label)
+
         chips = QHBoxLayout()
         chips.setContentsMargins(0, 0, 0, 0)
         chips.setSpacing(3)
+        if represented:
+            chips.addWidget(_pill("Other PAN/TAN", t.accent_light, t.accent))
         chips.addWidget(_pill(case.pan, t.bg_table_alt, t.text_primary))
         for ay in case.ays[:1]:
             chips.addWidget(_pill(ay, t.bg_table_alt, t.text_muted))
@@ -1186,7 +1206,11 @@ class EProceedingsWorkspace(QWidget):
         back.clicked.connect(lambda clicked=False: self._back_to_browse())
         head.addWidget(back, 0, Qt.AlignmentFlag.AlignTop)
 
-        head.addWidget(_avatar(case.name, case.pan, 44),
+        represented = bool(getattr(case, "represented", False))
+        owner = (getattr(case, "owner", "") or "").strip()
+        display_name = owner if (represented and owner) else case.name
+
+        head.addWidget(_avatar(display_name, case.pan, 44),
                        0, Qt.AlignmentFlag.AlignTop)
 
         text_col = QVBoxLayout()
@@ -1195,7 +1219,7 @@ class EProceedingsWorkspace(QWidget):
         name_row = QHBoxLayout()
         name_row.setContentsMargins(0, 0, 0, 0)
         name_row.setSpacing(6)
-        self._detail_name_label = _lbl(case.name, 17, bold=True)
+        self._detail_name_label = _lbl(display_name, 17, bold=True)
         self._detail_name_label.setSizePolicy(
             QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
         name_row.addWidget(self._detail_name_label)
@@ -1208,6 +1232,16 @@ class EProceedingsWorkspace(QWidget):
             name_row.addWidget(_pill("REMANDED", t.warning_bg, t.warning, 9))
         name_row.addStretch(1)
         text_col.addLayout(name_row)
+
+        if represented:
+            other_row = QHBoxLayout()
+            other_row.setContentsMargins(0, 0, 0, 0)
+            other_row.setSpacing(4)
+            other_row.addWidget(_pill("Other PAN/TAN", t.accent_light, t.accent))
+            other_row.addWidget(_lbl(
+                f"{case.pan} \u203a {case.name}", 10, color=t.text_muted))
+            other_row.addStretch(1)
+            text_col.addLayout(other_row)
 
         meta = QHBoxLayout()
         meta.setContentsMargins(0, 0, 0, 0)

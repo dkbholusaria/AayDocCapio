@@ -1,5 +1,5 @@
-import os, asyncio, zipfile, shutil, re
-from playwright.async_api import Page, Frame
+import os, asyncio, zipfile, shutil, re, time
+from playwright.async_api import Page, Frame, Locator
 from automation.downloader import update_browser_status
 from automation.diagnostics import capture_failure
 from automation.fs_util import is_present
@@ -74,6 +74,101 @@ async def _click_efile_26as(page: Page, log_callback) -> None:
             await asyncio.sleep(5)
 
 
+# Exact label on the ITD e-File -> Income Tax Returns submenu. Kept as the
+# first matcher, but NOT required: tag (`button` vs `a`) and label drift on
+# the live portal used to make `view_26as.wait_for(...)` time out. In the
+# same runs, Form 168's matcher failed at the analogous step — so this uses
+# tag/label-tolerant matching + retry + diagnostics, same as
+# downloader_168.py::_find_view_form_168 (issue #57).
+VIEW_FORM26AS_LABEL = "View Form 26AS"
+
+
+def view_form26as_matchers() -> list[dict]:
+    """Ordered (selector, has_text) matchers for the 'View Form 26AS' e-File
+    menu item, most specific first. `has_text=None` means no text filter."""
+    return [
+        {"selector": ".mat-mdc-menu-item", "has_text": VIEW_FORM26AS_LABEL},
+        {"selector": ".mat-mdc-menu-item",
+         "has_text": re.compile(r"view\s+form\s+26AS", re.IGNORECASE)},
+        {"selector": ".mat-mdc-menu-item",
+         "has_text": re.compile(r"form\s+26AS", re.IGNORECASE)},
+        {"selector": "xpath=//*[contains(normalize-space(.), 'View Form 26AS')]",
+         "has_text": None},
+    ]
+
+
+async def _wait_first_visible(candidates: list[Locator], timeout_ms: float) -> Locator:
+    """Poll `candidates`, return first currently-visible; total wait bounded."""
+    deadline = time.monotonic() + timeout_ms / 1000.0
+    while True:
+        for cand in candidates:
+            try:
+                if await cand.is_visible():
+                    return cand
+            except Exception:
+                pass
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Timeout {timeout_ms:.0f}ms exceeded: none of "
+                               f"{len(candidates)} candidate(s) became visible")
+        await asyncio.sleep(0.25)
+
+
+async def _find_view_form_26as(page: Page, log_callback, timeout_ms: int = 30000) -> Locator:
+    """Find the 'View Form 26AS' e-File menu item with retry + diagnostics."""
+    attempts = 4
+    deadline = time.monotonic() + timeout_ms / 1000.0
+    last_err: Exception | None = None
+    for attempt in range(attempts):
+        returns = page.locator("//*[text()='Income Tax Returns']").first
+        try:
+            await returns.hover()
+        except Exception:
+            pass
+        await asyncio.sleep(1.0 if attempt == 0 else 1.5)
+        candidates = [page.locator(m["selector"], has_text=m["has_text"]).first
+                      if m["has_text"] is not None else page.locator(m["selector"]).first
+                      for m in view_form26as_matchers()]
+        window = max(1.0, min(8.0, deadline - time.monotonic()))
+        try:
+            return await _wait_first_visible(candidates, window * 1000)
+        except Exception as e:
+            last_err = e
+        if attempt == attempts - 1:
+            break
+        log_callback(f"[26AS] View Form 26AS not ready (attempt {attempt + 1}/{attempts}) — "
+                     f"reopening e-File...")
+        try:
+            await page.keyboard.press("Escape")
+            await asyncio.sleep(1)
+        except Exception:
+            pass
+        try:
+            await _click_efile_26as(page, log_callback)
+            await asyncio.sleep(1.0)
+        except Exception:
+            pass
+        try:
+            await page.locator("//*[text()='Income Tax Returns']").first.wait_for(
+                state="visible", timeout=10000)
+        except Exception:
+            pass
+    # Evidence: what menu items ARE on screen, + screenshot/HTML snapshot.
+    try:
+        items = page.locator(".mat-mdc-menu-item:visible")
+        n = await items.count()
+        log_callback(f"[26AS] {n} visible menu item(s) at failure:")
+        for i in range(min(n, 40)):
+            try:
+                txt = (await items.nth(i).inner_text()).strip().replace("\n", " ")
+            except Exception:
+                txt = ""
+            log_callback(f"[26AS]   - {txt!r}")
+    except Exception as e:
+        log_callback(f"[26AS] Could not list visible menu items: {e}")
+    await capture_failure(page, log_callback, "26AS_view_form26as_menu_failed")
+    raise last_err or TimeoutError("Timeout — View Form 26AS menu item not found")
+
+
 async def _navigate_to_traces_1_0(page: Page, log_callback) -> Page:
     """One-time navigation to TRACES 1.0's Tax Credit / view26AS.xhtml page —
     everything up to (but not including) selecting an Assessment Year, which
@@ -121,8 +216,8 @@ async def _navigate_to_traces_1_0(page: Page, log_callback) -> Page:
     await asyncio.sleep(1.0)
     log_callback("[26AS] Clicking View Form 26AS — waiting for TRACES to load...")
     await update_browser_status(page, "26AS: Opening TRACES portal...")
-    view_26as = page.locator("//*[contains(text(),'View Form 26AS')]").first
-    await view_26as.wait_for(state="visible", timeout=30000)
+    # Tag/label-tolerant matching + retry + diagnostics (issue #57).
+    view_26as = await _find_view_form_26as(page, log_callback, timeout_ms=30000)
 
     # TRACES may open in a new tab or navigate in the same tab
     try:

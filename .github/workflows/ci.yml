@@ -4,6 +4,10 @@ on:
   push:
   pull_request:
 
+env:
+  # Qt has no display in CI; widget tests run offscreen.
+  QT_QPA_PLATFORM: offscreen
+
 jobs:
   build-check:
     runs-on: ubuntu-latest
@@ -17,3 +21,19 @@ jobs:
       # folder (never committed — see .gitignore), so CI can't run it directly.
       # This instead verifies the code it exercises actually imports cleanly.
       - run: python -c "from automation.ais_converter import convert_ais_json"
+
+  guards:
+    # B-101: these guard the theme token system, so they run on every push and
+    # pull request. Before this, no workflow ran pytest and the hardcoded-colour
+    # guard was only enforced on a developer's machine.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt pytest
+      - name: Theme tokens — no unexplained colours, WCAG AA contrast
+        run: python -m pytest test_theme_contrast.py -q
+      - name: No real client identifiers
+        run: python -m pytest test_no_real_identifiers.py -q

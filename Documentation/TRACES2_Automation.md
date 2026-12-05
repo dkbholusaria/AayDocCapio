@@ -28,6 +28,24 @@ Accumulated during Form 168 implementation. Reference this before automating any
   - Back button
   - Proceed button
 - **Radio buttons have NO aria-label** — must use coordinates
+
+## Reaching the Form 168 menu item (issue #57)
+
+The e-File → Income Tax Returns → **View Form 168** item is NOT guaranteed to be
+`button.mat-mdc-menu-item` with the exact label "View Form 168, Income Tax Act 2025":
+
+- The tag may be `button` or `a`; the class is `.mat-mdc-menu-item`.
+- The label may drop the ", Income Tax Act 2025" suffix, or read just "Form 168".
+- The nested CDK submenu can render slowly; a single 30s `wait_for` is not enough.
+
+`automation/downloader_168.py::_find_view_form_168()` handles this with ordered,
+tag/label-tolerant matchers (`view_form168_matchers()`), a re-hover + re-open
+e-File retry cycle, bounded first-visible polling (`_wait_first_visible`),
+and on final failure saves `debug/..._168_view_form168_menu_failed.{png,html}` +
+logs which menu items ARE visible. Same hardening for Form 26AS in
+`automation/downloader_26as.py::_find_view_form_26as()`. A `Timeout...` error
+message is preserved so the app still reports "Timed out — ITD dashboard still
+loading (try again)".
 - Semantics bounding boxes give accurate pixel positions for clickable elements
 
 ---

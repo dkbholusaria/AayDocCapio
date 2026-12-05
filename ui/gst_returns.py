@@ -70,6 +70,52 @@ def _fy_start(fy: str) -> date:
         return date.today()
 
 
+def download_plan(codes: list[str], period_keys: list[str], *,
+                  full_year: bool = False, fy: str = "") -> list[dict]:
+    """Ordered list of portal requests for the selected reports.
+
+    A ledger is a date-range statement: in full-year mode one request covers the
+    whole FY, so it appears once; otherwise it runs once per month. Returns are
+    always fetched month by month. Keeping this plan pure is what makes the
+    "one ledger request, not twelve" rule testable without a portal.
+    """
+    plan: list[dict] = []
+    period_keys = [key for key in period_keys if key]
+    if not period_keys:
+        return plan
+    # Imported here, not at module scope: `automation.gst.returns` imports
+    # Playwright, which should not load when the UI is merely built.
+    from automation.gst.returns import period_kind
+
+    def _entry(code: str, start: date, until: date, label: str,
+               period=None) -> dict:
+        return {"code": code, "definition": get_report(code), "start": start,
+                "until": until, "label": label, "period": period}
+
+    fy_start = _fy_start(fy) if (full_year and fy) else None
+    if fy_start is not None:
+        fy_end = _period_end(period_keys[-1])
+        for code in codes:
+            if get_report(code).is_ledger:
+                plan.append(_entry(code, fy_start, fy_end, f"FY {fy}"))
+        for key in period_keys:
+            period = Period.parse(key, kind=period_kind(key))
+            month_start = date(int(key[2:]), int(key[:2]), 1)
+            for code in codes:
+                if not get_report(code).is_ledger:
+                    plan.append(_entry(code, month_start, _period_end(key),
+                                       period.label, period))
+        return plan
+
+    for key in period_keys:
+        period = Period.parse(key, kind=period_kind(key))
+        month_start = date(int(key[2:]), int(key[:2]), 1)
+        for code in codes:
+            plan.append(_entry(code, month_start, _period_end(key),
+                               period.label, period))
+    return plan
+
+
 def _period_end(period_key: str) -> date:
     """Last day of a month period, clamped to today (ledger ranges end today)."""
     year, month = int(period_key[2:]), int(period_key[:2])
@@ -146,7 +192,23 @@ class _DownloadWorker(QThread):
 
         results: list[dict] = []
         async with async_playwright() as pw:
-            browser = await pw.chromium.launch(headless=self._headless)
+            # Same anti-WAF launch hardening the main ITD browser uses: the
+            # default ``--enable-automation`` flag and the automation blink
+            # feature make the GST WAF reject the returns dashboard.
+            launch_args = [
+                "--disable-blink-features=AutomationControlled",
+                "--disable-features=IsolateOrigins,site-per-process",
+                "--password-store=basic",
+                "--use-mock-keychain",
+            ]
+            if self._headless:
+                launch_args += [
+                    "--headless=new", "--disable-gpu",
+                    "--window-position=-10000,-10000",
+                ]
+            browser = await pw.chromium.launch(
+                headless=self._headless, args=launch_args,
+                ignore_default_args=["--enable-automation"])
             context = await browser.new_context()
             page = await context.new_page()
             try:
@@ -160,6 +222,12 @@ class _DownloadWorker(QThread):
                     self.failed.emit(
                         f"GST login did not complete ({login.get('reason')}).")
                     return results
+                try:
+                    from urllib.parse import urlparse
+                    landed = urlparse(login.get("url") or "").netloc or "unknown host"
+                except Exception:
+                    landed = "unknown host"
+                self.progress.emit(f"Signed in to GST ({landed}).")
 
                 session = GstSession(page, log=lambda msg: self.progress.emit(msg))
                 snapshot = await session.get_json(
@@ -169,68 +237,74 @@ class _DownloadWorker(QThread):
                 gstin = str((data or {}).get("gstin") or "")
                 if gstin:
                     self._client["gstin"] = gstin
-                if not await session.open_returns():
-                    self.failed.emit("Could not open the Returns dashboard.")
-                    return results
 
-                total = max(1, len(self._codes) * len(self._period_keys))
-                done = 0
-                meta_cache: dict = {}
-                ledger_start = (_fy_start(self._fy) if self._full_year and self._fy
-                                else None)
-                for period_key in self._period_keys:
-                    _checkpoint(lambda: self._stop)
-                    until = _period_end(period_key)
-                    start = ledger_start or date(int(period_key[2:]),
-                                                 int(period_key[:2]), 1)
-                    period = Period.parse(period_key, kind=period_kind(period_key))
-                    for code in self._codes:
-                        _checkpoint(lambda: self._stop)
-                        done += 1
-                        definition = get_report(code)
-                        if definition.is_ledger and ledger_start is not None:
-                            done_label = f"FY {self._fy}"
-                        else:
-                            done_label = period.label
+                plan = download_plan(self._codes, self._period_keys,
+                                     full_year=self._full_year, fy=self._fy)
+                # The returns host is only needed by GSTR-1/2A/3B and the
+                # return-host ledgers; GSTR-2B has its own host.
+                needs_returns = any(
+                    task["definition"].host == "return.gst.gov.in"
+                    for task in plan)
+                if needs_returns:
+                    try:
+                        opened_returns = await session.open_returns()
+                    except Exception:
+                        opened_returns = False
+                    if not opened_returns:
                         self.progress.emit(
-                            f"Fetching {definition.display} for {done_label} "
-                            f"({done}/{total})…")
-                        if definition.is_ledger:
-                            outcomes = await download_ledger(
-                                session, self._client_dir, self._client, code,
-                                start, until)
-                            ok = sum(1 for item in outcomes
-                                     if item.get("status") == "ok")
-                            results.append({
-                                "report": definition.display,
-                                "period": done_label,
-                                "status": "ok" if ok else (outcomes[0].get("status")
-                                                           if outcomes else "failed"),
-                                "message": "" if ok else (
-                                    outcomes[0].get("message", "") if outcomes else ""),
-                                "files": ok,
-                            })
-                            if not ok:
-                                # The page usually needs a moment before the next
-                                # portal call; give it one after a miss.
-                                await asyncio.sleep(3)
-                            continue
-                        record = await download_return(
-                            session, self._client_dir, self._client, code, period,
-                            client_name=str(self._client.get("name") or ""),
-                            meta_cache=meta_cache)
-                        _checkpoint(lambda: self._stop)
+                            "Could not open Returns dashboard; will try per-report "
+                            "navigation…")
+                total = max(1, len(plan))
+                meta_cache: dict = {}
+                for index, task in enumerate(plan, start=1):
+                    _checkpoint(lambda: self._stop)
+                    definition = task["definition"]
+                    self.progress.emit(
+                        f"Fetching {definition.display} for {task['label']} "
+                        f"({index}/{total})…")
+                    if definition.is_ledger:
+                        outcomes = await download_ledger(
+                            session, self._client_dir, self._client, task["code"],
+                            task["start"], task["until"])
+                        ok = sum(1 for item in outcomes
+                                 if item.get("status") == "ok")
                         results.append({
                             "report": definition.display,
-                            "period": done_label,
-                            "status": record.status,
-                            "message": record.error_message,
-                            "files": len(record.files),
+                            "period": task["label"],
+                            "status": "ok" if ok else (outcomes[0].get("status")
+                                                       if outcomes else "failed"),
+                            "message": "" if ok else (
+                                outcomes[0].get("message", "") if outcomes else ""),
+                            "files": ok,
                         })
+                        if not ok:
+                            # The page usually needs a moment before the next
+                            # portal call; give it one after a miss.
+                            await asyncio.sleep(3)
+                        continue
+                    record = await download_return(
+                        session, self._client_dir, self._client, task["code"],
+                        task["period"],
+                        client_name=str(self._client.get("name") or ""),
+                        meta_cache=meta_cache)
+                    _checkpoint(lambda: self._stop)
+                    results.append({
+                        "report": definition.display,
+                        "period": task["label"],
+                        "status": record.status,
+                        "message": record.error_message,
+                        "files": len(record.files),
+                    })
                 return results
             finally:
-                await context.close()
-                await browser.close()
+                try:
+                    await context.close()
+                except Exception:
+                    pass
+                try:
+                    await browser.close()
+                except Exception:
+                    pass
 
 
 class GstReportViewer(QDialog):
@@ -393,8 +467,14 @@ class GstReturnsPage(QWidget):
         self._table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self._table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._table.cellDoubleClicked.connect(self._on_row_double_clicked)
+        self._table.itemChanged.connect(lambda _item: self._refresh_summary())
         self._table.verticalHeader().setVisible(False)
-        self._table.verticalHeader().setDefaultSectionSize(40)
+        self._table.verticalHeader().setDefaultSectionSize(52)
+        # Make checkboxes easier to click/tap
+        self._table.setStyleSheet(
+            self._table.styleSheet()
+            + "\nQTableWidget::indicator { width: 20px; height: 20px; }"
+        )
         header = self._table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft |
@@ -409,6 +489,17 @@ class GstReturnsPage(QWidget):
         self._download_btn = _btn("Download Selected", "primary", height=34)
         self._download_btn.clicked.connect(self._download_selected)
         actions.addWidget(self._download_btn)
+        self._select_all_btn = _btn("Select All", "outline", height=34)
+        self._select_all_btn.clicked.connect(lambda: self._set_all_checked(True))
+        actions.addWidget(self._select_all_btn)
+        self._clear_btn = _btn("Clear", "outline", height=34)
+        self._clear_btn.clicked.connect(lambda: self._set_all_checked(False))
+        actions.addWidget(self._clear_btn)
+        self._filed_only_btn = _btn("Select Filed Only", "outline", height=34)
+        self._filed_only_btn.setToolTip(
+            "Tick returns the portal shows as filed, plus every ledger.")
+        self._filed_only_btn.clicked.connect(self._select_filed_only)
+        actions.addWidget(self._filed_only_btn)
         self._stop_btn = _btn("Stop", "outline", height=34)
         self._stop_btn.clicked.connect(self._stop)
         self._stop_btn.setEnabled(False)
@@ -433,6 +524,8 @@ class GstReturnsPage(QWidget):
         outer.addWidget(self._progress)
         self._status = _muted("", 10)
         outer.addWidget(self._status)
+        self._destination = _muted("", 9)
+        outer.addWidget(self._destination)
 
     # ------------------------------------------------------------------
     # Refresh
@@ -567,6 +660,7 @@ class GstReturnsPage(QWidget):
                 f"{client.get('name', '')} · FY {fy} · {period_label}. "
                 f"Tick rows and press Download Selected, or double-click a row.")
         self._download_btn.setEnabled(bool(client) and not self._running())
+        self._refresh_summary()
 
     def _set_row(self, row: int, definition, badge: str, token: str,
                  files: int, fetched: str, period_label: str, latest) -> None:
@@ -603,6 +697,58 @@ class GstReturnsPage(QWidget):
             "success": t.success, "warning": t.warning,
             "error": t.error, "muted": t.text_muted,
         }.get(token, t.text_primary))
+
+    # ------------------------------------------------------------------
+    # Selection helpers
+    # ------------------------------------------------------------------
+    def _set_all_checked(self, checked: bool) -> None:
+        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+        for row in range(self._table.rowCount()):
+            item = self._table.item(row, 0)
+            if item is not None and item.flags() & Qt.ItemFlag.ItemIsUserCheckable:
+                item.setCheckState(state)
+        self._refresh_summary()
+
+    def _select_filed_only(self) -> None:
+        """Tick returns the portal reports as filed, and every ledger."""
+        for row in range(self._table.rowCount()):
+            item = self._table.item(row, 0)
+            if item is None or not (item.flags() & Qt.ItemFlag.ItemIsUserCheckable):
+                continue
+            entry = next((candidate for candidate in self._rows
+                          if candidate["definition"].code ==
+                          item.data(Qt.ItemDataRole.UserRole)), None)
+            definition = entry["definition"] if entry else None
+            state = Qt.CheckState.Checked
+            if definition is not None and not definition.is_ledger:
+                records = entry["records"]
+                filed = any(str((record.portal_status or "")).upper() == "FIL"
+                            for record in records)
+                state = Qt.CheckState.Checked if filed else Qt.CheckState.Unchecked
+            item.setCheckState(state)
+        self._refresh_summary()
+
+    def _refresh_summary(self) -> None:
+        """Keep the 'x of y selected' count and destination note current."""
+        total = self._table.rowCount()
+        chosen = len(self._selected_codes())
+        client = self._client()
+        if not client:
+            self._summary.setText(
+                "No GST-enabled client yet. Add a GST username and password "
+                "under Clients, then come back.")
+            self._destination.setText("")
+            return
+        fy = self._fy_combo.currentText()
+        period_label = self._period_combo.currentText()
+        self._summary.setText(
+            f"{chosen} of {total} selected · {client.get('name', '')} · "
+            f"FY {fy} · {period_label}. Tick rows and press Download Selected, "
+            f"or double-click a row.")
+        folder = self._client_dir()
+        self._destination.setText(
+            f"Files are saved under {folder}/GST-Returns and .../GST-Ledgers"
+            if folder else "")
 
     # ------------------------------------------------------------------
     # Download
@@ -726,11 +872,22 @@ class GstReturnsPage(QWidget):
 
     def _on_finished(self, results: list) -> None:
         self._set_busy(False)
-        saved = sum(1 for item in results if item.get("status") == "ok")
-        pending = sum(1 for item in results if item.get("status") == "pending")
-        failed = len(results) - saved - pending
+        by_status: dict[str, int] = {}
+        for item in results:
+            status = str(item.get("status") or "failed")
+            by_status[status] = by_status.get(status, 0) + 1
+        labels = {
+            "ok": "saved", "pending": "generating", "timeout": "timed out",
+            "not_filed": "not filed", "not_applicable": "no records",
+            "partial": "partial", "failed": "failed",
+        }
+        parts = [f"{count} {labels.get(status, status)}"
+                 for status, count in by_status.items()]
+        summary_dir = self._client_dir()
         self._status.setText(
-            f"Finished: {saved} saved, {pending} generating, {failed} not saved.")
+            "Finished — " + (", ".join(parts) if parts else "nothing requested")
+            + (f". Saved under {summary_dir}" if summary_dir and by_status.get("ok")
+               else ""))
         for item in results:
             if item.get("status") not in ("ok", "pending"):
                 self._log(f"[GST] {item.get('report')} {item.get('period')}: "

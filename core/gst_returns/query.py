@@ -46,7 +46,11 @@ def json_files(client_dir: str, record: ReturnRecord) -> list[str]:
 
 
 def load_payload(client_dir: str, record: ReturnRecord):
-    """Load the first JSON member of a record; the parts are separate files."""
+    """Load the record's JSON payload, merging multi-file parts when present.
+
+    GSTR-2A and GSTR-2B can arrive split into several files; the viewer and the
+    workbook need every row, so the parts are merged by their list fields.
+    """
     paths = json_files(client_dir, record)
     if not paths:
         csv_paths = csv_files(client_dir, record)
@@ -57,11 +61,51 @@ def load_payload(client_dir: str, record: ReturnRecord):
             except OSError:
                 return None
         return None
-    try:
-        with open(paths[0], "r", encoding="utf-8") as handle:
-            return json.load(handle)
-    except (OSError, ValueError):
+    payloads = []
+    for path in paths:
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                payloads.append(json.load(handle))
+        except (OSError, ValueError):
+            continue
+    if not payloads:
         return None
+    merged = payloads[0]
+    if len(payloads) > 1:
+        merged = merge_payloads(payloads)
+    return merged
+
+
+def merge_payloads(payloads: list):
+    """Merge split portal files: list values are concatenated, dicts merged."""
+    if not payloads:
+        return None
+    if not isinstance(payloads[0], dict):
+        return payloads[0]
+    merged = dict(payloads[0])
+    for payload in payloads[1:]:
+        if not isinstance(payload, dict):
+            continue
+        for key, value in payload.items():
+            if isinstance(value, list) and isinstance(merged.get(key), list):
+                merged[key] = merged[key] + value
+            elif isinstance(value, dict) and isinstance(merged.get(key), dict):
+                merged[key] = merge_dicts(merged[key], value)
+            elif key not in merged:
+                merged[key] = value
+    return merged
+
+
+def merge_dicts(first: dict, second: dict) -> dict:
+    merged = dict(first)
+    for key, value in second.items():
+        if isinstance(value, list) and isinstance(merged.get(key), list):
+            merged[key] = merged[key] + value
+        elif isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = merge_dicts(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
 
 
 def csv_files(client_dir: str, record: ReturnRecord) -> list[str]:

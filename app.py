@@ -6669,6 +6669,12 @@ class AayDocCapioApp(QMainWindow):
             self.log("[Audit Probe] Return-status check is running — try again after it finishes.")
             return
         self._audit_probe_running = True
+        tab = getattr(self, "_retstatus_tab", None)
+        if tab is not None:
+            try:
+                tab.set_audit_probe_running(True)
+            except Exception:
+                pass
         targets = []
         by_pan = {c.get("pan", "").upper(): c for c in self.vault.get_all_assessees()}
         for pan in pans:
@@ -6685,6 +6691,10 @@ class AayDocCapioApp(QMainWindow):
         tab = getattr(self, "_retstatus_tab", None)
         if tab is not None:
             try:
+                tab.set_audit_probe_running(False)
+            except Exception:
+                pass
+            try:
                 tab.set_audit_report_results(results)
             except Exception as e:
                 self.log(f"[Audit Probe] Could not apply results: {e}")
@@ -6694,8 +6704,12 @@ class AayDocCapioApp(QMainWindow):
         asyncio.set_event_loop(loop)
         try:
             loop.run_until_complete(self._execute_audit_probe(targets))
-        except Exception as e:
+        except BaseException as e:
             self.log(f"[System Error] Audit report check crashed: {e}")
+            try:
+                self._audit_probe_done_signal.emit({})
+            except Exception:
+                pass
         finally:
             loop.close()
             self._audit_probe_running = False
