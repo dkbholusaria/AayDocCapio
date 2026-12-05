@@ -140,16 +140,76 @@ class GstSession:
         return False
 
     async def open_welcome(self) -> None:
+        """Return to the services welcome page the way a user does.
+
+        Direct navigation to a GST host is WAF-blocked after a while, so an
+        existing services tab or a portal link is preferred; goto is fallback.
+        """
+        try:
+            for candidate in self.page.context.pages:
+                url = (candidate.url or "").lower()
+                if "services.gst.gov.in" in url and "accessdenied" not in url:
+                    self.page = candidate
+                    return
+        except Exception:
+            pass
+        if "services.gst.gov.in" not in self.page.url:
+            clicked = False
+            try:
+                clicked = bool(await self.page.evaluate("""() => {
+                    const links = Array.from(document.querySelectorAll('a'));
+                    const hit = links.find(a => {
+                        const href = a.href || '';
+                        return href.includes('services.gst.gov.in/services/auth/dashboard')
+                            || href.includes('services.gst.gov.in/services/auth/fowelcome');
+                    });
+                    if (!hit) return false;
+                    hit.click();
+                    return true;
+                }"""))
+            except Exception:
+                clicked = False
+            if clicked:
+                await self.page.wait_for_timeout(4000)
+                target = next((p for p in self.page.context.pages
+                               if "services.gst.gov.in" in p.url), None)
+                if target is not None:
+                    self.page = target
+                if "services.gst.gov.in" in self.page.url:
+                    return
         for _ in range(2):
             try:
                 await self.page.goto(WELCOME_URL, wait_until="domcontentloaded",
                                      timeout=60000)
                 await self.page.wait_for_timeout(2500)
-                if "fowelcome" in self.page.url:
+                if "fowelcome" in self.page.url or (
+                        "services.gst.gov.in" in self.page.url
+                        and "accessdenied" not in self.page.url):
                     return
             except Exception:
                 await self.page.wait_for_timeout(1500)
         self.log("[GST] Welcome page not reached; continuing anyway.")
+
+    async def click_href(self, needle: str) -> bool:
+        """Click an anchor whose href contains ``needle`` (page-owned link)."""
+        try:
+            return bool(await self.page.evaluate("""(needle) => {
+                const a = Array.from(document.querySelectorAll('a'))
+                    .find(x => (x.href || '').includes(needle));
+                if (!a) return false;
+                a.click();
+                return true;
+            }""", needle))
+        except Exception:
+            return False
+
+    def _page_on_host(self, host: str):
+        try:
+            return next((p for p in self.page.context.pages
+                         if host in (p.url or "")
+                         and "accessdenied" not in (p.url or "")), None)
+        except Exception:
+            return None
 
     async def click_text(self, text: str, *, contains: bool = True) -> bool:
         try:
@@ -170,6 +230,10 @@ class GstSession:
     async def open_returns(self) -> bool:
         """Reach the returns dashboard, the host that owns the report APIs."""
         if "return.gst.gov.in" in self.page.url and "dashboard" in self.page.url:
+            return True
+        existing = self._page_on_host("return.gst.gov.in")
+        if existing is not None:
+            self.page = existing
             return True
         if "return.gst.gov.in" not in self.page.url:
             await self.open_welcome()
@@ -214,47 +278,53 @@ class GstSession:
                 and "accessdenied" not in self.page.url)
 
     async def open_cash_ledger(self) -> bool:
-        if "payment.gst.gov.in" in self.page.url:
+        if "payment.gst.gov.in" in self.page.url and "accessdenied" not in self.page.url:
             return True
-        await self.open_welcome()
-        if not await self.click_text("Electronic Cash Ledger"):
-            try:
-                await self.page.goto(PAYMENT_LEDGER_URL, wait_until="domcontentloaded",
-                                     timeout=60000)
-                await self.page.wait_for_timeout(3500)
-            except Exception:
-                return False
-        target = next((p for p in self.page.context.pages
-                       if "payment.gst.gov.in" in p.url), None)
-        if target is not None:
-            self.page = target
-        await self.page.wait_for_timeout(1500)
-        return ("payment.gst.gov.in" in self.page.url
-                and "accessdenied" not in self.page.url)
+        existing = self._page_on_host("payment.gst.gov.in")
+        if existing is not None:
+            self.page = existing
+            return True
+        for _attempt in range(3):
+            await self.open_returns()
+            clicked = await self.click_href(
+                "payment.gst.gov.in/payment/auth/ledger/cashledger")
+            if not clicked:
+                clicked = await self.click_text("Electronic Cash Ledger")
+            if not clicked:
+                await self.open_welcome()
+                clicked = await self.click_text("Electronic Cash Ledger")
+            await self.page.wait_for_timeout(6000)
+            target = self._page_on_host("payment.gst.gov.in")
+            if target is not None:
+                self.page = target
+                return True
+            await asyncio.sleep(3)
+        return False
 
     async def open_negative_liability(self) -> bool:
-        if "statement.gst.gov.in" in self.page.url:
+        if "statement.gst.gov.in" in self.page.url and "accessdenied" not in self.page.url:
             return True
-        await self.open_welcome()
-        clicked = await self.click_text(
-            "Negative liability statement - Regular Taxpayers")
-        if not clicked:
-            clicked = await self.click_text("Negative liability statement")
-        await self.page.wait_for_timeout(5000)
-        target = next((p for p in self.page.context.pages
-                       if "statement.gst.gov.in" in p.url), None)
-        if target is not None:
-            self.page = target
-        if "statement.gst.gov.in" not in self.page.url:
-            try:
-                await self.page.goto(
-                    "https://statement.gst.gov.in/ledgersw/auth/ledgers/negliabreg",
-                    wait_until="domcontentloaded", timeout=60000)
-                await self.page.wait_for_timeout(3500)
-            except Exception:
-                return False
-        return ("statement.gst.gov.in" in self.page.url
-                and "accessdenied" not in self.page.url)
+        existing = self._page_on_host("statement.gst.gov.in")
+        if existing is not None:
+            self.page = existing
+            return True
+        for _attempt in range(3):
+            await self.open_returns()
+            clicked = await self.click_href(
+                "statement.gst.gov.in/ledgersw/auth/ledgers/negliabreg")
+            if not clicked:
+                await self.open_welcome()
+                clicked = await self.click_text(
+                    "Negative liability statement - Regular Taxpayers")
+            if not clicked:
+                clicked = await self.click_text("Negative liability statement")
+            await self.page.wait_for_timeout(6000)
+            target = self._page_on_host("statement.gst.gov.in")
+            if target is not None:
+                self.page = target
+                return True
+            await asyncio.sleep(3)
+        return False
 
 
 # --------------------------------------------------------------------------
@@ -770,8 +840,11 @@ def ledger_url(code: str, start: date, end: date, client: dict) -> str:
     if code == "LIABILITY_II":
         return f"https://{RETURN_HOST}/returns/auth/api/getopenliabilities"
     if code == "NEGATIVE_LIABILITY":
-        return (f"https://statement.gst.gov.in/ledgersw/auth/api/getnegliabdet"
-                f"?frmdt={start:%d/%m/%Y}&todt={end:%d/%m/%Y}")
+        # Confirmed live: the statement page calls getnegliabdetfor3B with
+        # fromdate/todate (DD/MM/YYYY), not the older getnegliabdet form.
+        return (f"https://statement.gst.gov.in/ledgersw/auth/api/"
+                f"getnegliabdetfor3B?fromdate={start:%d/%m/%Y}"
+                f"&todate={end:%d/%m/%Y}")
     return ""
 
 
