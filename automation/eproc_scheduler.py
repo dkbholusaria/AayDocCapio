@@ -30,6 +30,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "fetch_gst": True,
     "fetch_itat": True,
     "fetch_gstat": True,
+    "fetch_cestat": True,
     "last_run_finished": "",
     "last_run_summary": {},
     "next_run_at": "",
@@ -162,6 +163,7 @@ def normalise_config(raw: dict | None) -> dict[str, Any]:
     cfg["fetch_gst"] = _as_bool(source.get("fetch_gst"), True)
     cfg["fetch_itat"] = _as_bool(source.get("fetch_itat"), True)
     cfg["fetch_gstat"] = _as_bool(source.get("fetch_gstat"), True)
+    cfg["fetch_cestat"] = _as_bool(source.get("fetch_cestat"), True)
 
     cfg["last_run_finished"] = str(source.get("last_run_finished", "") or "")
     summary = source.get("last_run_summary", {})
@@ -360,6 +362,14 @@ def build_queue(clients: list[dict], cfg: dict, today: date | None = None) -> tu
 
     if pending:
         selected = pending[:cap]
+        # A leftover queue smaller than the daily cap must not shrink the run:
+        # top it up from the rotation so the remaining clients still get their
+        # turn instead of waiting behind the leftover one.
+        if len(selected) < cap:
+            have = {client_key(c) for c in selected}
+            rest = [c for c in _rotated(scoped, config["rotation_cursor"])
+                    if client_key(c) not in have]
+            selected += rest[:cap - len(selected)]
         config["queue_remaining"] = _pans(pending[cap:])
         return selected, config
 
@@ -467,13 +477,14 @@ def format_countdown(seconds: int) -> str:
 
 
 def litigation_fetch_enabled(cfg: dict | None) -> bool:
-    """True when either tribunal next-hearing feed is enabled."""
+    """True when any tribunal next-hearing feed is enabled."""
     config = normalise_config(cfg)
-    return bool(config["fetch_itat"] or config["fetch_gstat"])
+    return bool(config["fetch_itat"] or config["fetch_gstat"]
+                or config["fetch_cestat"])
 
 
 def litigation_cases(store, cfg: dict | None) -> list[dict]:
-    """Stored ITAT/GSTAT cases that need a scheduled next-hearing refresh.
+    """Stored ITAT/GSTAT/CESTAT cases that need a scheduled next-hearing refresh.
 
     These cases are not client-credential based, so they are queued separately
     from the Income Tax/GST client queue. Entries are
@@ -530,6 +541,31 @@ def litigation_cases(store, cfg: dict | None) -> list[dict]:
                     "headless": True,
                 },
             })
+    if config["fetch_cestat"]:
+        for row in store.cestat_cases():
+            if not isinstance(row, dict) or not row.get("id"):
+                continue
+            number = str(row.get("number") or "").strip()
+            year = str(row.get("year") or "").strip()
+            if not number or not year:
+                continue
+            search_by = row.get("search_by") or "dno"
+            out.append({
+                "module": "cestat",
+                "id": str(row["id"]),
+                "label": str(row.get("case_no") or number),
+                "params": {
+                    "bench": row.get("bench") or "",
+                    "search_by": search_by,
+                    "number": number,
+                    "year": year,
+                    "case_type": row.get("case_type") if search_by == "cno" else None,
+                    "max_attempts": 6,
+                    "pace_ms": 3500,
+                    "wall_limit_s": 240,
+                    "headless": True,
+                },
+            })
     return out
 
 
@@ -574,4 +610,33 @@ def apply_litigation_fetch(store, module: str, case_id: str, result: dict) -> bo
             fields = {"case_status": "No record found", "next_hearing": "",
                       "last_fetched": stamp}
         return bool(store.update_gstat_case(case_id, **fields))
+    if module == "cestat":
+        if rows:
+            row = rows[0]
+            status = str(row.get("case_status") or row.get("status") or "").strip()
+            fields = {
+                "name": str(row.get("name") or row.get("petitioner") or "").strip(),
+                "respondent": str(row.get("respondent") or "").strip(),
+                "bench": str(row.get("bench") or "").strip(),
+                "bench_type": str(row.get("bench_type") or "").strip(),
+                "case_status": status,
+                "diary_no": str(row.get("diary_no") or "").strip(),
+                "case_no": str(row.get("case_no") or "").strip(),
+                "case_year": str(row.get("case_year") or "").strip(),
+                "filed_on": str(row.get("filed_on") or "").strip(),
+                "impugned_type": str(row.get("impugned_type") or "").strip(),
+                "impugned_no": str(row.get("impugned_no") or "").strip(),
+                "impugned_date": str(row.get("impugned_date") or "").strip(),
+                "petitioner_advocate": str(row.get("petitioner_advocate") or "").strip(),
+                "respondent_advocate": str(row.get("respondent_advocate") or "").strip(),
+                "next_hearing": str(row.get("next_hearing") or "").strip(),
+                "proceedings": list(row.get("proceedings") or []),
+                "details_url": row.get("details_url") or "",
+                "last_fetched": stamp,
+                "last_fetch_result": {"reason": result.get("reason", ""), "row": row},
+            }
+        else:
+            fields = {"case_status": "No record found", "next_hearing": "",
+                      "last_fetched": stamp}
+        return bool(store.update_cestat_case(case_id, **fields))
     return False

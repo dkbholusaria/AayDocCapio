@@ -4074,6 +4074,15 @@ class AayDocCapioApp(QMainWindow):
                     page._gstat.reload()
                 except Exception as exc:
                     self.log(f"[Error] Opening GSTAT case {native_id}: {exc}")
+        elif module == "cestat":
+            self._nav_shell.go("litigation")
+            page = getattr(self, "_litigation_page", None)
+            if page is not None:
+                try:
+                    page._switch(5)
+                    page._cestat.reload()
+                except Exception as exc:
+                    self.log(f"[Error] Opening CESTAT case {native_id}: {exc}")
         elif module == "gst":
             # B-40 WS-2: open the GST workspace on the matching record.
             try:
@@ -5361,7 +5370,8 @@ class AayDocCapioApp(QMainWindow):
             except ValueError:
                 pass
         tribunal = [name for name, key in (("ITAT", "fetch_itat"),
-                                          ("GSTAT", "fetch_gstat"))
+                                          ("GSTAT", "fetch_gstat"),
+                                          ("CESTAT", "fetch_cestat"))
                     if cfg.get(key, True)]
         if tribunal:
             parts.append("Tribunal dates: " + ", ".join(tribunal))
@@ -6930,7 +6940,7 @@ class AayDocCapioApp(QMainWindow):
             clients, cfg = [], cfg
             cfg["queue_remaining"] = []
         if not clients and not tribunal_cases:
-            self.log("[Auto-Fetch] No clients in scope or queue is empty.")
+            self.log("[Auto-Fetch] No clients in scope and no tribunal cases — nothing to do.")
             self._eproc_auto_schedule_next(cfg)
             return
         spec = self._eproc_auto_year_spec() if clients else None
@@ -6956,7 +6966,8 @@ class AayDocCapioApp(QMainWindow):
         self._eproc_auto_counts = {"synced": 0, "failed": 0, "skipped": 0,
                                    "flagged": 0, "timeouts": 0,
                                    "itat_fetched": 0, "itat_failed": 0,
-                                   "gstat_fetched": 0, "gstat_failed": 0}
+                                   "gstat_fetched": 0, "gstat_failed": 0,
+                                   "cestat_fetched": 0, "cestat_failed": 0}
         self._eproc_auto_running = True
         self._eproc_auto_aborted = False
         self._eproc_auto_paused = False
@@ -6967,7 +6978,7 @@ class AayDocCapioApp(QMainWindow):
         self._eproc_auto_started_at = datetime.datetime.now()
 
         self._eproc_auto_dialog = None
-        if clients:
+        if clients or tribunal_cases:
             all_modules = set()
             for client in clients:
                 if cfg.get("fetch_income_tax", True) and str(client.get("pan", "")).strip():
@@ -6975,6 +6986,15 @@ class AayDocCapioApp(QMainWindow):
                 if cfg.get("fetch_gst", True) and client.get("gst_username") and client.get("gst_password"):
                     all_modules.add("gst_proceedings")
             all_modules = all_modules or {"e_proceedings"}
+            # Tribunal next-hearing fetches are run too — give them a visible
+            # row instead of leaving them out of the progress window.
+            tribunal_rows = [{
+                "ident": f"{case['module'].upper()}:{case['id']}",
+                "kind": case["module"].upper(),
+                "name": f"{case['module'].upper()} — {case.get('label') or case['id']}",
+                "id_value": case.get("label") or "",
+                "ay_label": "",
+            } for case in tribunal_cases]
             self._eproc_auto_dialog = BatchProgressDialog(
                 clients, all_modules, year_specs=year_specs,
                 ay="Notices Auto-Fetch",
@@ -6985,7 +7005,8 @@ class AayDocCapioApp(QMainWindow):
                 pause_callback=self._eproc_auto_pause,
                 resume_pause_callback=self._eproc_auto_resume_pause,
                 restart_callback=self._eproc_auto_restart_run,
-                skip_future_callback=self._eproc_auto_skip_future_clients)
+                skip_future_callback=self._eproc_auto_skip_future_clients,
+                extra_rows=tribunal_rows, show_modules=True)
             self._eproc_auto_dialog.show()
             self._eproc_auto_dialog.raise_()
 
@@ -6996,6 +7017,9 @@ class AayDocCapioApp(QMainWindow):
                 client_base = os.path.dirname(client_dir)
                 self._eproc_auto_paths[key] = client_base
                 self._eproc_auto_dialog.set_client_path(ident, spec["ay_label"], client_base)
+            for row in tribunal_rows:
+                self._eproc_auto_set_status(
+                    row["ident"], "", "⏳ Pending next-hearing fetch")
 
         self.log(f"[Auto-Fetch] Starting — {len(clients)} client(s), "
                  f"{len(tribunal_cases)} tribunal case(s), "
@@ -7088,7 +7112,8 @@ class AayDocCapioApp(QMainWindow):
                     pass
 
     async def _eproc_auto_fetch_litigation(self, cfg):
-        """Refresh next-hearing dates for saved ITAT and GSTAT cases."""
+        """Refresh next-hearing dates for saved ITAT, GSTAT and CESTAT cases."""
+        from automation.cestat_case_status import fetch_cestat_case_status
         from automation.gstat_case_status import fetch_gstat_case_status
         from automation.itat_case_status import fetch_itat_case_status
         from automation.eproc_scheduler import apply_litigation_fetch, cooldown_for
@@ -7108,12 +7133,17 @@ class AayDocCapioApp(QMainWindow):
             module = item.get("module")
             case_id = item.get("id")
             label = item.get("label") or case_id
+            row_ident = f"{str(module).upper()}:{case_id}"
+            self._eproc_auto_set_status(row_ident, "",
+                                        f"⏳ Fetching {module.upper()} next hearing…")
             self.log(f"[Auto-Fetch] Fetching {module.upper()} next hearing: {label}")
             try:
                 if module == "itat":
                     result = await fetch_itat_case_status(log=self.log, **item["params"])
                 elif module == "gstat":
                     result = await fetch_gstat_case_status(log=self.log, **item["params"])
+                elif module == "cestat":
+                    result = await fetch_cestat_case_status(log=self.log, **item["params"])
                 else:
                     continue
             except Exception as exc:
@@ -7133,11 +7163,22 @@ class AayDocCapioApp(QMainWindow):
                 except Exception as exc:
                     changed = False
                     self.log(f"[Auto-Fetch] {module.upper()} could not save {label}: {exc}")
+                row = (result.get("rows") or [{}])[0] if result.get("rows") else {}
+                hearing = str(row.get("next_hearing") or "").strip()
+                self._eproc_auto_set_status(
+                    row_ident, "",
+                    f"✅ {module.upper()} next hearing updated"
+                    + (f" — {hearing}" if hearing else ""))
                 self.log(f"[Auto-Fetch] {module.upper()} {label}: "
                          f"{'updated' if changed else 'no change'} "
                          f"({result.get('reason', '')})")
             else:
+                self._eproc_auto_set_status(
+                    row_ident, "",
+                    f"❌ {module.upper()} fetch failed — {result.get('reason')}")
                 self.log(f"[Auto-Fetch] {module.upper()} {label} failed: {result.get('reason')}")
+            if self._eproc_auto_dialog is not None:
+                self._eproc_auto_dialog.client_finished(row_ident, "")
             if (index < len(cases) - 1 and self._eproc_auto_running
                     and not self._eproc_auto_skip_future):
                 seconds = cooldown_for(cfg["doc_cooldown_sec"], cfg["jitter_sec"])
@@ -7596,10 +7637,11 @@ class AayDocCapioApp(QMainWindow):
         counts = self._eproc_auto_counts
         itat = counts.get("itat_fetched", 0)
         gstat = counts.get("gstat_fetched", 0)
+        cestat = counts.get("cestat_fetched", 0)
         self.log(f"[Auto-Fetch] Finished — {counts.get('synced', 0)} synced, "
                  f"{counts.get('failed', 0)} failed, {counts.get('flagged', 0)} password issue(s), "
                  f"{counts.get('skipped', 0)} skipped, "
-                 f"{itat} ITAT / {gstat} GSTAT date(s) refreshed.")
+                 f"{itat} ITAT / {gstat} GSTAT / {cestat} CESTAT date(s) refreshed.")
         if not was_aborted:
             notify_windows(
                 "AayDocCapio — Auto-Fetch Complete",

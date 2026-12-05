@@ -137,6 +137,18 @@ def _now_label() -> str:
     return datetime.now().strftime("%d-%b-%Y %H:%M")
 
 
+def _table_qss(t):
+    return (
+        "QTableWidget {"
+        f" background:{t.bg_table}; alternate-background-color:{t.bg_table_alt};"
+        f" gridline-color:{t.grid}; border:1.5px solid {t.border}; border-radius:8px; outline:0; }}"
+        "QHeaderView::section {"
+        f" background:{t.bg_header}; color:{t.text_muted}; font-weight:bold; border:none; border-bottom:1px solid {t.border}; padding:6px; }}"
+        "QTableWidget::item:selected {"
+        f" background:{t.row_selected_bg}; color:{t.row_selected_fg}; }}"
+    )
+
+
 def _portal_options(cached=None):
     """(bench, case-type, search-type) options for the search dialog.
 

@@ -6,7 +6,7 @@ Single source of truth for every mutable litigation action:
 * per-document replied / ignored overrides,
 * manual personal-hearing dates,
 * matters and their fee / billing / reimbursement entries,
-* manually-added/fetched ITAT and GSTAT case-status records.
+* manually-added/fetched ITAT, GSTAT and CESTAT case-status records.
 
 Everything is persisted under one vault settings namespace (``"litigation"``)
 via ``VaultManager.get_setting`` / ``update_setting`` — the same proven,
@@ -26,6 +26,7 @@ Storage shape (schema 2)::
       "history": {"<case_uid>": [ {"ts", "action", "label"}, ... ]},
       "itat_cases":  [ {manual ITAT case record...} ],
       "gstat_cases": [ {manual GSTAT case record...} ],
+      "cestat_cases": [ {manual CESTAT case record...} ],
       "gstat_form_options": {"bench": [...], "case_type": [...],
                              "search_type": [...], "fetched": "DD-Mon-YYYY HH:MM"},
     }
@@ -73,6 +74,7 @@ def _empty() -> dict:
         "history": {},
         "itat_cases": [],
         "gstat_cases": [],
+        "cestat_cases": [],
         "gstat_form_options": {},
     }
 
@@ -95,6 +97,8 @@ def _normalise(raw) -> dict:
         data["itat_cases"] = [c for c in raw["itat_cases"] if isinstance(c, dict)]
     if isinstance(raw.get("gstat_cases"), list):
         data["gstat_cases"] = [c for c in raw["gstat_cases"] if isinstance(c, dict)]
+    if isinstance(raw.get("cestat_cases"), list):
+        data["cestat_cases"] = [c for c in raw["cestat_cases"] if isinstance(c, dict)]
     if isinstance(raw.get("gstat_form_options"), dict):
         data["gstat_form_options"] = raw["gstat_form_options"]
     # Schema 1 -> 2 migration: the payload only gains ``history``; the default
@@ -521,6 +525,43 @@ class LitigationStore:
         data["gstat_form_options"] = kept
         self.save(data)
         return kept
+
+    # -- CESTAT cases ----------------------------------------------------
+
+    def cestat_cases(self) -> list:
+        data = self.get()
+        rows = data.get("cestat_cases")
+        return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
+    def save_cestat_cases(self, rows: list) -> None:
+        data = self.get()
+        data["cestat_cases"] = [r for r in rows if isinstance(r, dict)]
+        self.save(data)
+
+    def add_cestat_case(self, case: dict) -> dict:
+        data = self.get()
+        data.setdefault("cestat_cases", []).append(case)
+        self.save(data)
+        return case
+
+    def update_cestat_case(self, case_id: str, **fields) -> bool:
+        data = self.get()
+        for raw in data.get("cestat_cases", []):
+            if raw.get("id") == case_id:
+                raw.update(fields)
+                self.save(data)
+                return True
+        return False
+
+    def delete_cestat_case(self, case_id: str) -> bool:
+        data = self.get()
+        rows = data.get("cestat_cases", [])
+        new_rows = [r for r in rows if r.get("id") != case_id]
+        if len(new_rows) == len(rows):
+            return False
+        data["cestat_cases"] = new_rows
+        self.save(data)
+        return True
 
     # -- matters ---------------------------------------------------------
 

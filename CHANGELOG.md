@@ -6,6 +6,17 @@ All notable changes to AayDocCapio are documented here.
 
 ### New Features
 
+#### CESTAT case status in the Litigation hub (F-59, #59)
+- **CESTAT cases now sit beside ITAT and GSTAT in the Litigation hub** — save a case once and the hub keeps its parties, bench, stage and next hearing date
+- **Two ways to find a case** — by Diary No, or by Case No with its case type (Customs, Excise, Service Tax, Anti-dumping or Central Sale Tax)
+- **All nine CESTAT benches** — Delhi, Chandigarh, Mumbai, Ahmedabad, Bangalore, Allahabad, Kolkata, Chennai and Hyderabad
+- **The portal's captcha is handled for you** — a search needs no captcha input on the portal's normal path; when the portal does refuse a search, the app reads the image itself, refuses codes it is unsure of, refreshes the image and tries again a few times before saying plainly that it could not read it
+- **Next hearing date reaches the Dashboard and Calendar** — it appears as a case date and as a calendar event like any other tribunal date
+- **"Not listed yet" when there is no date** — newly filed matters with no hearing yet still show their parties, bench and status, and only get a calendar entry once a hearing is listed
+- **Close or reopen a case yourself** — your choice is kept through later refreshes and restarts, so a case you closed does not quietly reopen
+- **Scheduled refresh you can switch off** — a CESTAT next hearing dates toggle in Auto-Fetch settings turns the background refresh on or off, alongside the ITAT and GSTAT ones
+- **A note on the portal's quirks** in `Documentation/cestat-case-status.md`
+
 #### e-Proceedings: "Of Other PAN/TAN" role and response history (F-54, #54)
 - **Both portal roles are synced in one run** — the client's own proceedings and the proceedings of every client the login represents ("Of Other PAN/TAN")
 - **Other-PAN notices are filed under their real client** — saved in `e-Proceedings/of-other-pan/<PAN>-<client>/`, with the PAN and name recorded in the proceeding metadata, and shown as that client's cases in the e-Proceedings workspace (matched to the vault when the client is there)
@@ -118,6 +129,11 @@ To force a fresh copy of a document, delete that file from the client folder and
 - **Incremental sync (F-2)** — repeat downloads no longer re-fetch everything. Each sync compares the portal's notices with what's already saved (by reference ID and issue date) and downloads **only new or changed documents**; a run with nothing new finishes with "✅ e-Proceedings — Up to date (N unchanged)" and creates no duplicates
 
 ### Bug Fixes
+
+#### "Add ITAT Case" opens the form again
+- **Fixed the button doing nothing** — pressing **Add ITAT Case** on the Litigation hub's ITAT tab failed before the form could appear, because the Save/Cancel row used a part of the window toolkit that the screen's file never loaded; it is now loaded
+- **Saving works end to end** — the form opens with Bench, Appeal Type, Appeal Number and Year, Save adds the case to the list straight away, and Cancel closes without adding anything
+- **A guard test now catches this whole class of bug** — `tests/test_itat_add_case.py` fails the build if any screen uses a toolkit widget it has not loaded, and also opens the Add dialog and saves through it, so a silent button cannot slip back in
 
 #### e-Proceedings keeps going when one order popup stays open (#135)
 - **Fixed a sync stopping with "could not open" and downloading nothing** after a closed proceeding's **Download Closure Order** popup failed to show its Download button: that popup's backdrop stayed over the list and blocked the next proceeding's button, so the run gave up on the whole client

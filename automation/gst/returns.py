@@ -83,9 +83,95 @@ class GstSession:
     page: Page
     log: callable = field(default=lambda _msg: None)
     _host_ready: dict = field(default_factory=dict)
+    #: Absolute URL each portal host was last opened on. A browser tab can only
+    #: call a host's API from that host's own page (the WAF drops the rest), so
+    #: every request is made to land back on the host that owns it first.
+    _host_urls: dict = field(default_factory=dict)
+
+    def host_of(self, url: str) -> str:
+        """The gst.gov.in host a URL belongs to (``''`` for anything else)."""
+        try:
+            from urllib.parse import urlparse
+            host = (urlparse(url).hostname or "").lower()
+        except Exception:
+            return ""
+        return host if host.endswith(".gst.gov.in") else ""
+
+    def _ensure_parked(self, host: str, page_url: str) -> bool:
+        """Record the page we are on; True when it already serves ``host``."""
+        if not host:
+            return True
+        if host in (page_url or "").lower():
+            self._host_urls[host] = page_url
+            return True
+        return False
+
+    def _park_url(self, host: str) -> str:
+        """The last page seen on ``host``, or a sensible default for it."""
+        parked = self._host_urls.get(host)
+        if parked:
+            return parked
+        return {
+            RETURN_HOST: DASHBOARD_URL,
+            GSTR2B_HOST: GSTR2B_URL,
+            PAYMENT_HOST: PAYMENT_LEDGER_URL,
+            "statement.gst.gov.in":
+                "https://statement.gst.gov.in/ledgersw/auth/ledgers/negliabreg",
+            "services.gst.gov.in": WELCOME_URL,
+        }.get(host, f"https://{host}/")
+
+    async def _return_to_host(self, host: str) -> bool:
+        """Make sure the current page is back on ``host`` before an API call.
+
+        The report downloaders hop between hosts (returns, GSTR-2B, cash
+        ledger); a fetch made from the wrong host is answered by a WAF error,
+        which used to surface as ``TypeError: Failed to fetch``. Each host is
+        reached through the portal's own links and kept in its own tab, so the
+        dashboard does not have to be reloaded by URL (which the WAF blocks).
+        """
+        if not host or not self._alive():
+            return False
+        try:
+            for candidate in self.page.context.pages:
+                url = (candidate.url or "").lower()
+                if host in url and "accessdenied" not in url:
+                    self.page = candidate
+                    self._host_urls[host] = candidate.url
+                    return True
+        except Exception:
+            pass
+        if host == RETURN_HOST:
+            return await self.open_returns()
+        if host == PAYMENT_HOST:
+            return await self.open_cash_ledger()
+        if host == "statement.gst.gov.in":
+            return await self.open_negative_liability()
+        if host == GSTR2B_HOST:
+            return await self.open_gstr2b()
+        if host == "services.gst.gov.in":
+            await self.open_welcome()
+            return self._welcome_ok()
+        target = self._park_url(host)
+        try:
+            await self.page.goto(target, wait_until="domcontentloaded",
+                                 timeout=60000)
+            await self._pause(2500)
+        except Exception:
+            return False
+        if self._ensure_parked(host, self.page.url):
+            return True
+        self.log(f"[GST] Could not return to {host} (url="
+                 f"{self.page.url[:120]}); request may fail.")
+        return False
 
     async def get_json(self, url: str, timeout_ms: int = 60000) -> dict:
-        """GET a portal JSON URL from inside the current page."""
+        """GET a portal JSON URL from inside the page that owns its host."""
+        host = self.host_of(url)
+        if host:
+            try:
+                await self._return_to_host(host)
+            except Exception:
+                pass
         try:
             result = await self.page.evaluate(
                 """async ({url, timeout}) => {
@@ -118,13 +204,14 @@ class GstSession:
 
         The portal answers WAF blocks with HTML and status 200, so the bytes
         are checked before anything is written. A failed download is retried
-        once with a fresh request.
+        once with a fresh request, sent with the page's own host as referer.
         """
         for attempt in range(2):
+            referer = self.page.url if self._alive() else DASHBOARD_URL
             try:
                 response = await self.page.context.request.get(
                     url, timeout=120000, fail_on_status_code=False,
-                    headers={"Referer": DASHBOARD_URL,
+                    headers={"Referer": referer or DASHBOARD_URL,
                              "Accept": "application/zip, application/json, */*"})
                 body = await response.body()
                 if response.status == 200 and body and not _is_html(body):
@@ -132,6 +219,8 @@ class GstSession:
                     with open(target, "wb") as handle:
                         handle.write(body)
                     return True
+                self.log(f"[GST] Download answer rejected "
+                         f"(status={response.status})")
             except Exception as exc:
                 self.log(f"[GST] Download failed: {str(exc)[:100]}")
             if attempt == 0:
@@ -139,17 +228,72 @@ class GstSession:
         self.log("[GST] Download did not return a usable file")
         return False
 
-    async def open_welcome(self) -> None:
+    def _alive(self) -> bool:
+        """True when the current page is still usable (not crashed/closed)."""
+        try:
+            return not self.page.is_closed()
+        except Exception:
+            return False
+
+    def _welcome_ok(self) -> bool:
+        """True on any usable services.gst.gov.in page (login/WAF excluded)."""
+        url = self.page.url or ""
+        if "services.gst.gov.in" not in url:
+            return False
+        low = url.lower()
+        return "accessdenied" not in low and "/services/login" not in low
+
+    async def open_welcome(self) -> bool:
+        """Return to the services welcome page the way a user does.
+
+        Direct navigation to the GST hosts is WAF-blocked after a while, so a
+        portal link on the current page is tried first; a plain goto is only
+        the fallback. Any authenticated services page is accepted: the portal
+        does not always land on ``fowelcome`` after login.
+        """
+        if not self._alive():
+            return False
+        if self._welcome_ok():
+            return True
+        if "services.gst.gov.in" not in self.page.url:
+            clicked = False
+            try:
+                clicked = bool(await self.page.evaluate("""() => {
+                    const links = Array.from(document.querySelectorAll('a'));
+                    const hit = links.find(a => {
+                        const href = a.href || '';
+                        return href.includes('services.gst.gov.in/services/auth/dashboard')
+                            || href.includes('services.gst.gov.in/services/auth/fowelcome')
+                            || href.includes('services.gst.gov.in/services/');
+                    });
+                    if (!hit) return false;
+                    hit.click();
+                    return true;
+                }"""))
+            except Exception:
+                clicked = False
+            if clicked:
+                await self._pause(4000)
+                await self._follow_new_page("services.gst.gov.in")
+                if self._welcome_ok():
+                    return True
         for _ in range(2):
+            if not self._alive():
+                return False
             try:
                 await self.page.goto(WELCOME_URL, wait_until="domcontentloaded",
                                      timeout=60000)
-                await self.page.wait_for_timeout(2500)
-                if "fowelcome" in self.page.url:
-                    return
+                await self._pause(2500)
+                if self._welcome_ok():
+                    return True
             except Exception:
-                await self.page.wait_for_timeout(1500)
-        self.log("[GST] Welcome page not reached; continuing anyway.")
+                if not self._alive():
+                    return False
+                await self._pause(1500)
+        url = self.page.url if self._alive() else "page closed"
+        self.log(f"[GST] Welcome page not reached (url={url[:120]}); "
+                 f"continuing anyway.")
+        return False
 
     async def click_text(self, text: str, *, contains: bool = True) -> bool:
         try:
@@ -167,94 +311,174 @@ class GstSession:
         except Exception:
             return False
 
+    def _on_host(self, host: str) -> bool:
+        """True when the current page is on ``host`` and not access-denied."""
+        url = (self.page.url or "").lower()
+        ok = host in url and "accessdenied" not in url
+        if ok:
+            self._host_urls[host] = self.page.url
+        return ok
+
+    async def _pause(self, ms: int) -> None:
+        """``wait_for_timeout`` that never raises when the page has gone away."""
+        if not self._alive():
+            return
+        try:
+            await self.page.wait_for_timeout(ms)
+        except Exception:
+            pass
+
+    async def _follow_new_page(self, host: str, host_url: str = "") -> None:
+        """Open the host in this tab unless it is already here or in another.
+
+        The newer portal opens the returns and statement hosts in a new tab;
+        older layouts navigate in place. Give a new tab a moment to appear
+        before falling back to navigating this page.
+        """
+        for _ in range(3):
+            try:
+                target = next((p for p in self.page.context.pages
+                               if host in (p.url or "")), None)
+            except Exception:
+                target = None
+            if target is not None:
+                self.page = target
+                return
+            if not host_url or not self._alive() or self._on_host(host):
+                return
+            await self._pause(1000)
+        if not host_url or not self._alive() or self._on_host(host):
+            return
+        try:
+            await self.page.goto(host_url, wait_until="domcontentloaded",
+                                 timeout=60000)
+            await self._pause(3500)
+        except Exception:
+            pass
+
     async def open_returns(self) -> bool:
         """Reach the returns dashboard, the host that owns the report APIs."""
-        if "return.gst.gov.in" in self.page.url and "dashboard" in self.page.url:
+        if not self._alive():
+            return False
+        if self._on_host(RETURN_HOST):
             return True
-        if "return.gst.gov.in" not in self.page.url:
-            await self.open_welcome()
-        for label in ("RETURN DASHBOARD", "CONTINUE TO DASHBOARD"):
-            if await self.click_text(label):
-                await self.page.wait_for_timeout(6000)
-                break
-        target = next((p for p in self.page.context.pages
-                       if "return.gst.gov.in" in p.url), None)
-        if target is not None:
-            self.page = target
-        if "return.gst.gov.in" not in self.page.url:
-            self.log("[GST] Returns dashboard not opened by click; trying the URL.")
-            try:
-                await self.page.goto(DASHBOARD_URL, wait_until="domcontentloaded",
-                                     timeout=60000)
-                await self.page.wait_for_timeout(4000)
-            except Exception:
+        # A click from the portal dashboard is the path the WAF expects; direct
+        # navigation is only the fallback.
+        await self.open_welcome()
+        if not self._alive():
+            return False
+        clicked = False
+        for label in ("RETURN DASHBOARD", "CONTINUE TO DASHBOARD", "Returns Dashboard",
+                      "Returns", "File Returns"):
+            if not self._alive():
                 return False
-        return "return.gst.gov.in" in self.page.url and "accessdenied" not in self.page.url
+            if await self.click_text(label):
+                clicked = True
+                await self._pause(6000)
+                break
+        if clicked:
+            await self._follow_new_page(RETURN_HOST)
+            if self._on_host(RETURN_HOST):
+                return True
+        # Fallback: direct navigation to the dashboard URL.
+        if not self._alive():
+            return False
+        try:
+            await self.page.goto(DASHBOARD_URL, wait_until="domcontentloaded",
+                                 timeout=60000)
+            await self._pause(4000)
+        except Exception:
+            pass
+        await self._follow_new_page(RETURN_HOST)
+        ok = self._alive() and self._on_host(RETURN_HOST)
+        if not ok:
+            self.log(f"[GST] Returns dashboard not reached (url="
+                     f"{(self.page.url if self._alive() else 'page closed')[:120]})")
+        return ok
 
     async def open_gstr2b(self) -> bool:
-        if "gstr2b.gst.gov.in" in self.page.url:
+        if not self._alive():
+            return False
+        if self._on_host(GSTR2B_HOST):
             return True
         await self.open_welcome()
+        if not self._alive():
+            return False
         for label in ("GSTR-2B", "GSTR2B", "Auto-drafted ITC"):
-            if await self.click_text(label):
-                await self.page.wait_for_timeout(6000)
-                break
-        target = next((p for p in self.page.context.pages
-                       if "gstr2b.gst.gov.in" in p.url), None)
-        if target is not None:
-            self.page = target
-        if "gstr2b.gst.gov.in" not in self.page.url:
-            try:
-                await self.page.goto(GSTR2B_URL, wait_until="domcontentloaded",
-                                     timeout=60000)
-                await self.page.wait_for_timeout(4000)
-            except Exception:
+            if not self._alive():
                 return False
-        return ("gstr2b.gst.gov.in" in self.page.url
-                and "accessdenied" not in self.page.url)
+            if await self.click_text(label):
+                await self._pause(6000)
+                break
+        await self._follow_new_page(GSTR2B_HOST, GSTR2B_URL)
+        ok = self._alive() and self._on_host(GSTR2B_HOST)
+        if not ok:
+            self.log(f"[GST] GSTR-2B page not reached (url="
+                     f"{(self.page.url if self._alive() else 'page closed')[:120]})")
+        return ok
+
+    async def click_href(self, needle: str) -> bool:
+        """Click an anchor whose href contains ``needle`` (page-owned link)."""
+        try:
+            return bool(await self.page.evaluate("""(needle) => {
+                const a = Array.from(document.querySelectorAll('a'))
+                    .find(x => (x.href || '').includes(needle));
+                if (!a) return false;
+                a.click();
+                return true;
+            }""", needle))
+        except Exception:
+            return False
 
     async def open_cash_ledger(self) -> bool:
-        if "payment.gst.gov.in" in self.page.url:
+        """Reach the payment host through the portal's own ledger link.
+
+        A cross-host fetch from the returns page is blocked by the WAF, so the
+        page has to finish loading on the payment host before calling its API.
+        """
+        if not self._alive():
+            return False
+        if self._on_host(PAYMENT_HOST):
             return True
-        await self.open_welcome()
-        if not await self.click_text("Electronic Cash Ledger"):
-            try:
-                await self.page.goto(PAYMENT_LEDGER_URL, wait_until="domcontentloaded",
-                                     timeout=60000)
-                await self.page.wait_for_timeout(3500)
-            except Exception:
+        for _attempt in range(3):
+            if not self._alive():
                 return False
-        target = next((p for p in self.page.context.pages
-                       if "payment.gst.gov.in" in p.url), None)
-        if target is not None:
-            self.page = target
-        await self.page.wait_for_timeout(1500)
-        return ("payment.gst.gov.in" in self.page.url
-                and "accessdenied" not in self.page.url)
+            await self.open_returns()
+            clicked = await self.click_text("Electronic Cash Ledger")
+            if not clicked:
+                # The dashboard itself carries the same link.
+                clicked = await self.click_href(
+                    "payment.gst.gov.in/payment/auth/ledger/cashledger")
+            await self._pause(6000)
+            await self._follow_new_page(PAYMENT_HOST, PAYMENT_LEDGER_URL)
+            if self._on_host(PAYMENT_HOST):
+                return True
+            await asyncio.sleep(3)
+        return False
 
     async def open_negative_liability(self) -> bool:
-        if "statement.gst.gov.in" in self.page.url:
+        statement = "statement.gst.gov.in"
+        statement_url = "https://statement.gst.gov.in/ledgersw/auth/ledgers/negliabreg"
+        if not self._alive():
+            return False
+        if self._on_host(statement):
             return True
-        await self.open_welcome()
-        clicked = await self.click_text(
-            "Negative liability statement - Regular Taxpayers")
-        if not clicked:
-            clicked = await self.click_text("Negative liability statement")
-        await self.page.wait_for_timeout(5000)
-        target = next((p for p in self.page.context.pages
-                       if "statement.gst.gov.in" in p.url), None)
-        if target is not None:
-            self.page = target
-        if "statement.gst.gov.in" not in self.page.url:
-            try:
-                await self.page.goto(
-                    "https://statement.gst.gov.in/ledgersw/auth/ledgers/negliabreg",
-                    wait_until="domcontentloaded", timeout=60000)
-                await self.page.wait_for_timeout(3500)
-            except Exception:
+        for _attempt in range(3):
+            if not self._alive():
                 return False
-        return ("statement.gst.gov.in" in self.page.url
-                and "accessdenied" not in self.page.url)
+            await self.open_returns()
+            clicked = await self.click_href(
+                "statement.gst.gov.in/ledgersw/auth/ledgers/negliabreg")
+            if not clicked:
+                await self.open_welcome()
+                await self.click_text(
+                    "Negative liability statement - Regular Taxpayers")
+            await self._pause(6000)
+            await self._follow_new_page(statement, statement_url)
+            if self._on_host(statement):
+                return True
+            await asyncio.sleep(3)
+        return False
 
 
 # --------------------------------------------------------------------------
@@ -746,7 +970,7 @@ LEDGER_APIS = {
     "REVERSAL": (RETURN_HOST, "/returns/auth/internalapi/getRevRclmDetls", "dates"),
     "RCM": (RETURN_HOST, "/returns/auth/internalapi/getRcmDetls", "dates"),
     "NEGATIVE_LIABILITY": ("statement.gst.gov.in",
-                           "/ledgersw/auth/api/getnegliabdet", "dates"),
+                           "/ledgersw/auth/api/getnegliabdetfor3B", "dates"),
 }
 
 
@@ -765,13 +989,17 @@ def ledger_url(code: str, start: date, end: date, client: dict) -> str:
         return (f"https://{RETURN_HOST}/returns/auth/internalapi/getRcmDetls"
                 f"?fdate={start:%d/%m/%Y}&tdate={end:%d/%m/%Y}")
     if code == "LIABILITY_I":
+        # Confirmed live: the portal wants MMYYYY here (042026), and rejects
+        # the DD/MM/YYYY and MM/YYYY forms.
         return (f"https://{RETURN_HOST}/returns/auth/api/retdtl"
                 f"?fdate={start:%m%Y}&to_dt={end:%m%Y}&gstin={gstin}")
     if code == "LIABILITY_II":
         return f"https://{RETURN_HOST}/returns/auth/api/getopenliabilities"
     if code == "NEGATIVE_LIABILITY":
-        return (f"https://statement.gst.gov.in/ledgersw/auth/api/getnegliabdet"
-                f"?frmdt={start:%d/%m/%Y}&todt={end:%d/%m/%Y}")
+        # Confirmed live: this page calls getnegliabdetfor3B with fromdate/todate.
+        return (f"https://statement.gst.gov.in/ledgersw/auth/api/"
+                f"getnegliabdetfor3B?fromdate={start:%d/%m/%Y}"
+                f"&todate={end:%d/%m/%Y}")
     return ""
 
 
@@ -793,6 +1021,8 @@ async def download_ledger(session: GstSession, client_dir: str, client: dict,
             not await session.open_negative_liability():
         session.log("[GST] Negative liability page not reachable")
     elif code not in {"CASH", "NEGATIVE_LIABILITY"} and windows:
+        # Credit, liability, reversal and RCM are all served from the returns
+        # host, so the page must be sitting on that dashboard.
         await session.open_returns()
     definition = get_report(code.upper())
     for window_start, window_end in windows:

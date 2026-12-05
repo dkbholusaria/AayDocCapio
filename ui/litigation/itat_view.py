@@ -10,7 +10,7 @@ from datetime import date, datetime
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QTableWidget,
     QTableWidgetItem, QHeaderView, QAbstractItemView, QDialog, QFormLayout,
-    QLineEdit, QComboBox, QTextEdit, QMessageBox, QFrame,
+    QLineEdit, QComboBox, QTextEdit, QMessageBox, QFrame, QDialogButtonBox,
 )
 from PyQt6.QtCore import Qt, QObject, pyqtSignal
 from PyQt6.QtGui import QColor

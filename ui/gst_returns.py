@@ -192,7 +192,23 @@ class _DownloadWorker(QThread):
 
         results: list[dict] = []
         async with async_playwright() as pw:
-            browser = await pw.chromium.launch(headless=self._headless)
+            # Same anti-WAF launch hardening the main ITD browser uses: the
+            # default ``--enable-automation`` flag and the automation blink
+            # feature make the GST WAF reject the returns dashboard.
+            launch_args = [
+                "--disable-blink-features=AutomationControlled",
+                "--disable-features=IsolateOrigins,site-per-process",
+                "--password-store=basic",
+                "--use-mock-keychain",
+            ]
+            if self._headless:
+                launch_args += [
+                    "--headless=new", "--disable-gpu",
+                    "--window-position=-10000,-10000",
+                ]
+            browser = await pw.chromium.launch(
+                headless=self._headless, args=launch_args,
+                ignore_default_args=["--enable-automation"])
             context = await browser.new_context()
             page = await context.new_page()
             try:
@@ -206,6 +222,12 @@ class _DownloadWorker(QThread):
                     self.failed.emit(
                         f"GST login did not complete ({login.get('reason')}).")
                     return results
+                try:
+                    from urllib.parse import urlparse
+                    landed = urlparse(login.get("url") or "").netloc or "unknown host"
+                except Exception:
+                    landed = "unknown host"
+                self.progress.emit(f"Signed in to GST ({landed}).")
 
                 session = GstSession(page, log=lambda msg: self.progress.emit(msg))
                 snapshot = await session.get_json(
@@ -215,12 +237,23 @@ class _DownloadWorker(QThread):
                 gstin = str((data or {}).get("gstin") or "")
                 if gstin:
                     self._client["gstin"] = gstin
-                if not await session.open_returns():
-                    self.failed.emit("Could not open the Returns dashboard.")
-                    return results
 
                 plan = download_plan(self._codes, self._period_keys,
                                      full_year=self._full_year, fy=self._fy)
+                # The returns host is only needed by GSTR-1/2A/3B and the
+                # return-host ledgers; GSTR-2B has its own host.
+                needs_returns = any(
+                    task["definition"].host == "return.gst.gov.in"
+                    for task in plan)
+                if needs_returns:
+                    try:
+                        opened_returns = await session.open_returns()
+                    except Exception:
+                        opened_returns = False
+                    if not opened_returns:
+                        self.progress.emit(
+                            "Could not open Returns dashboard; will try per-report "
+                            "navigation…")
                 total = max(1, len(plan))
                 meta_cache: dict = {}
                 for index, task in enumerate(plan, start=1):
@@ -264,8 +297,14 @@ class _DownloadWorker(QThread):
                     })
                 return results
             finally:
-                await context.close()
-                await browser.close()
+                try:
+                    await context.close()
+                except Exception:
+                    pass
+                try:
+                    await browser.close()
+                except Exception:
+                    pass
 
 
 class GstReportViewer(QDialog):
@@ -430,7 +469,12 @@ class GstReturnsPage(QWidget):
         self._table.cellDoubleClicked.connect(self._on_row_double_clicked)
         self._table.itemChanged.connect(lambda _item: self._refresh_summary())
         self._table.verticalHeader().setVisible(False)
-        self._table.verticalHeader().setDefaultSectionSize(40)
+        self._table.verticalHeader().setDefaultSectionSize(52)
+        # Make checkboxes easier to click/tap
+        self._table.setStyleSheet(
+            self._table.styleSheet()
+            + "\nQTableWidget::indicator { width: 20px; height: 20px; }"
+        )
         header = self._table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft |
