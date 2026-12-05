@@ -5773,7 +5773,8 @@ class AayDocCapioApp(QMainWindow):
         except Exception:
             pass
 
-    _LOG_TS_RE = re.compile(r"^\[(\d{2}:\d{2}:\d{2})\]\s*(.*)$", re.S)
+    _LOG_TS_RE = re.compile(
+        r"^\[(?:\d{2}-\d{2}-\d{4}\s)?(\d{2}:\d{2}:\d{2})\]\s?(.*)$", re.S)
 
     def _log_level_color(self, message: str) -> str:
         """Classify a log line the same way iBench does — by scanning for

@@ -152,6 +152,10 @@ To force a fresh copy of a document, delete that file from the client folder and
 - **Saving works end to end** — the form opens with Bench, Appeal Type, Appeal Number and Year, Save adds the case to the list straight away, and Cancel closes without adding anything
 - **A guard test now catches this whole class of bug** — `tests/test_itat_add_case.py` fails the build if any screen uses a toolkit widget it has not loaded, and also opens the Add dialog and saves through it, so a silent button cannot slip back in
 
+#### Activity Log shows the time again (#58)
+- **The log parser now accepts the full date-time stamp** written to `app.log`, so each line again shows its time and the message keeps its own colour
+- **Older time-only log lines still parse** for anyone with an existing log file
+
 #### e-Proceedings keeps going when one order popup stays open (#135)
 - **Fixed a sync stopping with "could not open" and downloading nothing** after a closed proceeding's **Download Closure Order** popup failed to show its Download button: that popup's backdrop stayed over the list and blocked the next proceeding's button, so the run gave up on the whole client
 - **The order popup is now given time to render** instead of being checked once — slow portal loads no longer count as "the popup never opened"
